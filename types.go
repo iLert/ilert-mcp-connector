@@ -365,14 +365,14 @@ type ClickHouseColumnInfo struct {
 }
 
 type ClickHouseTableInfo struct {
-	Database     string `json:"database"`
-	Table        string `json:"table"`
-	Engine       string `json:"engine"`
-	TotalRows    uint64 `json:"totalRows"`
-	TotalBytes   uint64 `json:"totalBytes"`
-	PrimaryKey   string `json:"primaryKey"`
-	SortingKey   string `json:"sortingKey"`
-	PartitionKey string `json:"partitionKey"`
+	Database     string  `json:"database"`
+	Table        string  `json:"table"`
+	Engine       string  `json:"engine"`
+	TotalRows    *uint64 `json:"totalRows,omitempty"`  // NULL for views, dictionaries, Distributed and some system tables
+	TotalBytes   *uint64 `json:"totalBytes,omitempty"` // NULL for views, dictionaries and some system tables
+	PrimaryKey   string  `json:"primaryKey"`
+	SortingKey   string  `json:"sortingKey"`
+	PartitionKey string  `json:"partitionKey"`
 }
 
 type ClickHouseMetrics struct {
@@ -391,18 +391,18 @@ type ClickHouseReplica struct {
 	IsLeader         uint8  `json:"isLeader"`
 	IsReadonly       uint8  `json:"isReadonly"`
 	IsSessionExpired uint8  `json:"isSessionExpired"`
-	FutureParts      uint64 `json:"futureParts"`
-	PartsToCheck     uint64 `json:"partsToCheck"`
+	FutureParts      uint32 `json:"futureParts"`
+	PartsToCheck     uint32 `json:"partsToCheck"`
 	ZookeeperPath    string `json:"zookeeperPath"`
 	ReplicaPath      string `json:"replicaPath"`
-	ColumnsVersion   int64  `json:"columnsVersion"`
-	QueueSize        uint64 `json:"queueSize"`
-	InsertsInQueue   uint64 `json:"insertsInQueue"`
-	MergesInQueue    uint64 `json:"mergesInQueue"`
+	ColumnsVersion   int32  `json:"columnsVersion"`
+	QueueSize        uint32 `json:"queueSize"`
+	InsertsInQueue   uint32 `json:"insertsInQueue"`
+	MergesInQueue    uint32 `json:"mergesInQueue"`
 	LogMaxIndex      uint64 `json:"logMaxIndex"`
 	LogPointer       uint64 `json:"logPointer"`
-	TotalReplicas    uint8  `json:"totalReplicas"`
-	ActiveReplicas   uint8  `json:"activeReplicas"`
+	TotalReplicas    uint32 `json:"totalReplicas"`
+	ActiveReplicas   uint32 `json:"activeReplicas"`
 	LostPartCount    uint64 `json:"lostPartCount"`
 }
 
@@ -416,7 +416,7 @@ type ClickHouseProcess struct {
 	TotalRows    uint64  `json:"totalRows"`
 	WrittenRows  uint64  `json:"writtenRows"`
 	WrittenBytes uint64  `json:"writtenBytes"`
-	MemoryUsage  uint64  `json:"memoryUsage"`
+	MemoryUsage  int64   `json:"memoryUsage"`
 	Query        string  `json:"query"`
 }
 
@@ -424,7 +424,7 @@ type ClickHouseMerge struct {
 	Database        string  `json:"database"`
 	Table           string  `json:"table"`
 	Elapsed         float64 `json:"elapsed"`
-	Progress        uint64  `json:"progress"`
+	Progress        float64 `json:"progress"`
 	NumPartsToMerge uint64  `json:"numPartsToMerge"`
 	RowsRead        uint64  `json:"rowsRead"`
 	BytesRead       uint64  `json:"bytesRead"`
@@ -440,7 +440,7 @@ type ClickHouseMutation struct {
 	Command          string  `json:"command"`
 	CreateTime       string  `json:"createTime"`
 	BlockNumbers     string  `json:"blockNumbers"`
-	PartsToDo        uint64  `json:"partsToDo"`
+	PartsToDo        int64   `json:"partsToDo"`
 	IsDone           uint8   `json:"isDone"`
 	LatestFailedPart *string `json:"latestFailedPart,omitempty"`
 	LatestFailTime   *string `json:"latestFailTime,omitempty"`
