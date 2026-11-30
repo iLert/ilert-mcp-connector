@@ -28,6 +28,38 @@ var errInvalidPostgresDatabase = errors.New("invalid or unreachable database")
 
 const defaultSessionThresholdSecs int64 = 60
 
+// postgresColumnsQuery returns the same values as information_schema.columns (data_type, is_nullable,
+// column_default, character_maximum_length, ordinal_position, is_identity), using the expressions of
+// that view, but reads the system catalogs directly. information_schema.columns only lists columns
+// of tables the user holds a privilege on; the catalogs need none, so the connector's user needs no
+// grant on the tables it describes.
+const postgresColumnsQuery = `SELECT a.attname,
+		CASE WHEN t.typtype = 'd' THEN
+			CASE WHEN bt.typelem <> 0 AND bt.typlen = -1 THEN 'ARRAY'
+				WHEN nbt.nspname = 'pg_catalog' THEN format_type(t.typbasetype, NULL)
+				ELSE 'USER-DEFINED' END
+		ELSE
+			CASE WHEN t.typelem <> 0 AND t.typlen = -1 THEN 'ARRAY'
+				WHEN nt.nspname = 'pg_catalog' THEN format_type(a.atttypid, NULL)
+				ELSE 'USER-DEFINED' END
+		END,
+		CASE WHEN a.attnotnull OR (t.typtype = 'd' AND t.typnotnull) THEN 'NO' ELSE 'YES' END,
+		CASE WHEN a.attgenerated = '' THEN pg_get_expr(ad.adbin, ad.adrelid) END,
+		information_schema._pg_char_max_length(information_schema._pg_truetypid(a, t), information_schema._pg_truetypmod(a, t)),
+		a.attnum,
+		CASE WHEN a.attidentity IN ('a', 'd') THEN 'YES' ELSE 'NO' END
+	FROM pg_attribute a
+		JOIN pg_class c ON c.oid = a.attrelid
+		JOIN pg_namespace nc ON nc.oid = c.relnamespace
+		JOIN pg_type t ON t.oid = a.atttypid
+		JOIN pg_namespace nt ON nt.oid = t.typnamespace
+		LEFT JOIN (pg_type bt JOIN pg_namespace nbt ON nbt.oid = bt.typnamespace) ON t.typtype = 'd' AND bt.oid = t.typbasetype
+		LEFT JOIN pg_attrdef ad ON ad.adrelid = a.attrelid AND ad.adnum = a.attnum
+	WHERE nc.nspname = $1 AND c.relname = $2
+		AND a.attnum > 0 AND NOT a.attisdropped
+		AND c.relkind IN ('r', 'v', 'f', 'p') AND NOT pg_is_other_temp_schema(nc.oid)
+	ORDER BY a.attnum`
+
 func parseSessionThreshold(param string) int64 {
 	if param == "" {
 		return defaultSessionThresholdSecs
@@ -258,11 +290,7 @@ func (h *PostgresHandler) DescribeTable(c *gin.Context) {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 
-	query := `SELECT column_name, data_type, is_nullable, column_default, character_maximum_length, ordinal_position, is_identity
-		FROM information_schema.columns
-		WHERE table_schema = $1 AND table_name = $2
-		ORDER BY ordinal_position`
-	rows, err := db.QueryContext(ctx, query, schema, table)
+	rows, err := db.QueryContext(ctx, postgresColumnsQuery, schema, table)
 	recordPostgresOperation("describe_table", err)
 	updatePostgresConnectionMetrics(h.db)
 	if err != nil {
