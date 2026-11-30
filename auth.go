@@ -2,6 +2,7 @@ package main
 
 import (
 	"crypto/rand"
+	"crypto/subtle"
 	"encoding/hex"
 	"net/http"
 	"os"
@@ -54,7 +55,8 @@ func AuthMiddleware() gin.HandlerFunc {
 			token = strings.TrimSpace(token)
 		}
 
-		if token != authToken {
+		// Constant-time comparison, so response timing does not reveal how much of the token matched.
+		if subtle.ConstantTimeCompare([]byte(token), []byte(authToken)) != 1 {
 			log.Warn().
 				Str("ip", c.ClientIP()).
 				Str("path", c.Request.URL.Path).

@@ -104,6 +104,8 @@ func main() {
 	srv := &http.Server{
 		Addr:    ":" + port,
 		Handler: router,
+		// Bounds how long a client may take to send the request headers (slowloris).
+		ReadHeaderTimeout: 10 * time.Second,
 	}
 
 	go func() {
