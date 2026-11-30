@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"net/http"
 	"os"
+	"sort"
 	"strings"
 	"time"
 
@@ -165,33 +166,6 @@ func NewKafkaHandler(config KafkaConfig) *KafkaHandler {
 	return &KafkaHandler{
 		config:      config,
 		adminClient: adminClient,
-	}
-}
-
-func processKafkaLogs(logChan chan kafka.LogEvent) {
-	for event := range logChan {
-		var logEvent *zerolog.Event
-		switch event.Level {
-		case 0, 1, 2:
-			logEvent = log.Fatal()
-		case 3:
-			logEvent = log.Error()
-		case 4:
-			logEvent = log.Warn()
-		case 5, 6:
-			logEvent = log.Info()
-		case 7:
-			logEvent = log.Debug()
-		default:
-			logEvent = log.Info()
-		}
-
-		logEvent.
-			Str("name", event.Name).
-			Str("tag", event.Tag).
-			Int("level", event.Level).
-			Str("component", "librdkafka").
-			Msg(event.Message)
 	}
 }
 
@@ -438,8 +412,6 @@ func (h *KafkaHandler) GetConsumerLag(c *gin.Context) {
 		return
 	}
 
-	lagData := make([]ConsumerLagInfo, 0)
-
 	configMap := buildKafkaConfigMap(h.config, 10000)
 	configMap["group.id"] = groupID
 	configMap["enable.auto.commit"] = false
@@ -452,8 +424,6 @@ func (h *KafkaHandler) GetConsumerLag(c *gin.Context) {
 	}
 	defer consumer.Close()
 
-	go processKafkaLogs(consumer.Logs())
-
 	committed, err := consumer.Committed(allPartitions, int(10*time.Second.Milliseconds()))
 	if err != nil {
 		log.Error().Err(err).Str("group", groupID).Msg("Failed to get committed offsets")
@@ -461,58 +431,57 @@ func (h *KafkaHandler) GetConsumerLag(c *gin.Context) {
 		return
 	}
 
-	committedMap := make(map[string]map[int32]kafka.Offset)
-	for _, tp := range committed {
-		topicName := ""
-		if tp.Topic != nil {
-			topicName = *tp.Topic
+	recordKafkaOperation("get_consumer_lag", nil)
+	c.JSON(http.StatusOK, ConsumerLagResponse{
+		GroupID: groupID,
+		Lag:     buildConsumerLag(committed, highWaterMarks.ResultInfos),
+	})
+}
+
+type topicPartitionKey struct {
+	topic     string
+	partition int32
+}
+
+// buildConsumerLag returns the lag of each partition the group has committed an offset for, sorted by
+// topic and partition. High watermarks are matched by topic name and partition: kafka.TopicPartition
+// holds the topic as a pointer, so a TopicPartition from the request does not find the one in the result.
+func buildConsumerLag(committed []kafka.TopicPartition, highWaterMarks map[kafka.TopicPartition]kafka.ListOffsetsResultInfo) []ConsumerLagInfo {
+	watermarks := make(map[topicPartitionKey]kafka.Offset, len(highWaterMarks))
+	for tp, info := range highWaterMarks {
+		if tp.Topic != nil && info.Error.Code() == kafka.ErrNoError {
+			watermarks[topicPartitionKey{*tp.Topic, tp.Partition}] = info.Offset
 		}
-		if committedMap[topicName] == nil {
-			committedMap[topicName] = make(map[int32]kafka.Offset)
-		}
-		committedOffset := tp.Offset
-		if committedOffset < 0 {
-			committedOffset = 0
-		}
-		committedMap[topicName][tp.Partition] = committedOffset
 	}
 
-	for _, tp := range allPartitions {
-		topicName := ""
-		if tp.Topic != nil {
-			topicName = *tp.Topic
-		}
-
-		committedOffset := kafka.Offset(0)
-		if topicMap, ok := committedMap[topicName]; ok {
-			if offset, ok := topicMap[tp.Partition]; ok {
-				committedOffset = offset
-			}
-		}
-
-		highWaterMarkInfo, ok := highWaterMarks.ResultInfos[tp]
-		if !ok || highWaterMarkInfo.Error.Code() != kafka.ErrNoError {
+	lagData := make([]ConsumerLagInfo, 0)
+	for _, tp := range committed {
+		// A negative offset (kafka.OffsetInvalid) means the group has no committed offset for the partition.
+		if tp.Topic == nil || tp.Error != nil || tp.Offset < 0 {
 			continue
 		}
-
-		highWaterMark := highWaterMarkInfo.Offset
-		lag := highWaterMark - committedOffset
+		highWaterMark, ok := watermarks[topicPartitionKey{*tp.Topic, tp.Partition}]
+		if !ok {
+			continue
+		}
+		lag := highWaterMark - tp.Offset
 		if lag < 0 {
 			lag = 0
 		}
-
 		lagData = append(lagData, ConsumerLagInfo{
-			Topic:         topicName,
+			Topic:         *tp.Topic,
 			Partition:     int(tp.Partition),
-			CurrentOffset: int64(committedOffset),
+			CurrentOffset: int64(tp.Offset),
 			HighWaterMark: int64(highWaterMark),
 			Lag:           int64(lag),
 		})
 	}
 
-	recordKafkaOperation("get_consumer_lag", nil)
-	c.JSON(http.StatusOK, ConsumerLagResponse{
-		GroupID: groupID,
-		Lag:     lagData,
+	sort.Slice(lagData, func(i, j int) bool {
+		if lagData[i].Topic != lagData[j].Topic {
+			return lagData[i].Topic < lagData[j].Topic
+		}
+		return lagData[i].Partition < lagData[j].Partition
 	})
+	return lagData
 }
