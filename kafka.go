@@ -23,6 +23,9 @@ func buildKafkaConfigMap(config KafkaConfig, timeoutMs int) kafka.ConfigMap {
 	configMap := kafka.ConfigMap{
 		"bootstrap.servers": strings.Join(config.Brokers, ","),
 		"client.id":         config.ClientID,
+		// The admin client is producer-based, where librdkafka defaults this to true: describing a
+		// topic that does not exist would then create it on brokers with auto.create.topics.enable.
+		"allow.auto.create.topics": false,
 	}
 
 	hasSSL := config.SSLCertLocation != "" && config.SSLKeyLocation != ""
