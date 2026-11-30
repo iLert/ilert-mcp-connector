@@ -29,7 +29,8 @@ func initAuth() {
 		log.Fatal().Err(err).Msg("Failed to generate authentication token")
 	}
 	authToken = hex.EncodeToString(tokenBytes)
-	log.Info().Str("token", authToken).Msg("Generated new authentication token")
+	// Warn level, so the token is logged with LOG_LEVEL=warn too: without it the connector cannot be used.
+	log.Warn().Str("token", authToken).Msg("AUTH_TOKEN is not set: generated an authentication token, which changes on every restart")
 }
 
 // AuthMiddleware validates the Authorization header token
