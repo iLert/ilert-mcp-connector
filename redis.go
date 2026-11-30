@@ -132,27 +132,28 @@ func (h *RedisHandler) GetKeyInfo(c *gin.Context) {
 		TTL:  int64(ttl.Seconds()),
 	}
 
-	if keyType == "list" {
+	switch keyType {
+	case "list":
 		length, err := client.LLen(ctx, key).Result()
 		if err == nil {
 			info.Size = length
 		}
-	} else if keyType == "set" {
+	case "set":
 		length, err := client.SCard(ctx, key).Result()
 		if err == nil {
 			info.Size = length
 		}
-	} else if keyType == "zset" {
+	case "zset":
 		length, err := client.ZCard(ctx, key).Result()
 		if err == nil {
 			info.Size = length
 		}
-	} else if keyType == "hash" {
+	case "hash":
 		length, err := client.HLen(ctx, key).Result()
 		if err == nil {
 			info.Size = length
 		}
-	} else if keyType == "stream" {
+	case "stream":
 		length, err := client.XLen(ctx, key).Result()
 		if err == nil {
 			info.Size = length
@@ -304,42 +305,43 @@ func (h *RedisHandler) GetMetrics(c *gin.Context) {
 			key := trimSpace(parts[0])
 			value := trimSpace(parts[1])
 			if key != "" {
-				if currentSection == "Server" {
+				switch currentSection {
+				case "Server":
 					if metrics.Server == nil {
 						metrics.Server = make(map[string]string)
 					}
 					metrics.Server[key] = value
-				} else if currentSection == "Memory" {
+				case "Memory":
 					if metrics.Memory == nil {
 						metrics.Memory = make(map[string]string)
 					}
 					metrics.Memory[key] = value
-				} else if currentSection == "Stats" {
+				case "Stats":
 					if metrics.Stats == nil {
 						metrics.Stats = make(map[string]string)
 					}
 					metrics.Stats[key] = value
-				} else if currentSection == "Clients" {
+				case "Clients":
 					if metrics.Clients == nil {
 						metrics.Clients = make(map[string]string)
 					}
 					metrics.Clients[key] = value
-				} else if currentSection == "Persistence" {
+				case "Persistence":
 					if metrics.Persistence == nil {
 						metrics.Persistence = make(map[string]string)
 					}
 					metrics.Persistence[key] = value
-				} else if currentSection == "Replication" {
+				case "Replication":
 					if metrics.Replication == nil {
 						metrics.Replication = make(map[string]string)
 					}
 					metrics.Replication[key] = value
-				} else if currentSection == "CPU" {
+				case "CPU":
 					if metrics.CPU == nil {
 						metrics.CPU = make(map[string]string)
 					}
 					metrics.CPU[key] = value
-				} else if currentSection == "Keyspace" {
+				case "Keyspace":
 					if metrics.Keyspace == nil {
 						metrics.Keyspace = make(map[string]string)
 					}

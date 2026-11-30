@@ -121,7 +121,8 @@ func (h *MySQLHandler) GetTables(c *gin.Context) {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 
-	query := "SHOW TABLES FROM " + quoteMySQLIdentifier(database)
+	// Identifiers cannot be bound as parameters; the name is validated and quoted (see identifiers.go).
+	query := "SHOW TABLES FROM " + quoteMySQLIdentifier(database) //nolint:gosec // G202: validated, quoted identifier
 	rows, err := h.db.QueryContext(ctx, query)
 	recordMySQLOperation("get_tables", err)
 	updateMySQLConnectionMetrics(h.db)
@@ -174,7 +175,8 @@ func (h *MySQLHandler) DescribeTable(c *gin.Context) {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 
-	query := "DESCRIBE " + quoteMySQLIdentifier(database) + "." + quoteMySQLIdentifier(table)
+	// Identifiers cannot be bound as parameters; the names are validated and quoted (see identifiers.go).
+	query := "DESCRIBE " + quoteMySQLIdentifier(database) + "." + quoteMySQLIdentifier(table) //nolint:gosec // G202: validated, quoted identifiers
 	rows, err := h.db.QueryContext(ctx, query)
 	recordMySQLOperation("describe_table", err)
 	updateMySQLConnectionMetrics(h.db)
@@ -278,6 +280,9 @@ func (h *MySQLHandler) GetMetrics(c *gin.Context) {
 				innodbStats[variable] = value
 			}
 		}
+		if err := innodbRows.Err(); err != nil {
+			log.Error().Err(err).Msg("Error iterating MySQL InnoDB status rows")
+		}
 		metrics.InnoDB = innodbStats
 	}
 
@@ -292,6 +297,9 @@ func (h *MySQLHandler) GetMetrics(c *gin.Context) {
 				globalStats[variable] = value
 			}
 		}
+		if err := globalRows.Err(); err != nil {
+			log.Error().Err(err).Msg("Error iterating MySQL global status rows")
+		}
 		metrics.Global = globalStats
 	}
 
@@ -305,6 +313,9 @@ func (h *MySQLHandler) GetMetrics(c *gin.Context) {
 			if err := variableRows.Scan(&variable, &value); err == nil {
 				variables[variable] = value
 			}
+		}
+		if err := variableRows.Err(); err != nil {
+			log.Error().Err(err).Msg("Error iterating MySQL global variables rows")
 		}
 		metrics.Variables = variables
 	}
@@ -339,6 +350,9 @@ func (h *MySQLHandler) GetMetrics(c *gin.Context) {
 				}
 				processList = append(processList, proc)
 			}
+		}
+		if err := processRows.Err(); err != nil {
+			log.Error().Err(err).Msg("Error iterating MySQL process list rows")
 		}
 		metrics.ProcessList = processList
 	}
@@ -392,11 +406,17 @@ func (h *MySQLHandler) getReplicationStatus(ctx context.Context) *ReplicationSta
 				}
 			}
 		}
+		if err := rows.Err(); err != nil {
+			log.Error().Err(err).Msg("Error reading MySQL master status")
+		}
 		return nil
 	}
 	defer rows.Close()
 
 	if !rows.Next() {
+		if err := rows.Err(); err != nil {
+			log.Error().Err(err).Msg("Error reading MySQL replica status")
+		}
 		return nil
 	}
 

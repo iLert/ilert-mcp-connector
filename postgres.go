@@ -418,6 +418,9 @@ func (h *PostgresHandler) getActivity(ctx context.Context) []PgProcessInfo {
 			Query:           nullStrPtr(queryText),
 		})
 	}
+	if err := rows.Err(); err != nil {
+		log.Error().Err(err).Msg("Error iterating pg_stat_activity rows")
+	}
 	return activity
 }
 
@@ -445,6 +448,9 @@ func (h *PostgresHandler) getDatabaseStats(ctx context.Context) []PgDatabaseStat
 		}
 		s.CacheHitRatio = computeCacheHitRatio(s.BlksHit, s.BlksRead)
 		stats = append(stats, s)
+	}
+	if err := rows.Err(); err != nil {
+		log.Error().Err(err).Msg("Error iterating pg_stat_database rows")
 	}
 	return stats
 }
@@ -477,6 +483,9 @@ func (h *PostgresHandler) getSettings(ctx context.Context) map[string]string {
 		if err := rows.Scan(&name, &setting); err == nil {
 			settings[name] = setting
 		}
+	}
+	if err := rows.Err(); err != nil {
+		log.Error().Err(err).Msg("Error iterating pg_settings rows")
 	}
 	return settings
 }
@@ -512,6 +521,9 @@ func (h *PostgresHandler) getReplicationInfo(ctx context.Context) *PgReplication
 				FlushLag:        nullStrPtr(flushLag),
 				ReplayLag:       nullStrPtr(replayLag),
 			})
+		}
+		if err := rows.Err(); err != nil {
+			log.Error().Err(err).Msg("Error iterating pg_stat_replication rows")
 		}
 		info.Replicas = replicas
 	}
@@ -645,6 +657,9 @@ func (h *PostgresHandler) getConnectionStats(ctx context.Context) *PostgresConne
 		}
 		groups = append(groups, g)
 	}
+	if err := rows.Err(); err != nil {
+		log.Error().Err(err).Msg("Error iterating connection count rows")
+	}
 
 	return aggregatePostgresConnections(groups, maxConnections, reserved)
 }
@@ -678,6 +693,9 @@ func (h *PostgresHandler) getLockInfo(ctx context.Context) *PgLockInfo {
 				BlockedUser:  nullStrPtr(user),
 				BlockingPIDs: parsePgIntArray(blockingPids),
 			})
+		}
+		if err := rows.Err(); err != nil {
+			log.Error().Err(err).Msg("Error iterating blocked query rows")
 		}
 		if len(blocked) > 0 {
 			info.BlockedQueries = blocked
@@ -748,6 +766,9 @@ func (h *PostgresHandler) querySessionIssues(ctx context.Context, query string, 
 		issue.Query = nullStrPtr(queryText)
 		issues = append(issues, issue)
 	}
+	if err := rows.Err(); err != nil {
+		log.Error().Err(err).Msg("Error iterating session issue rows")
+	}
 	return issues
 }
 
@@ -808,6 +829,9 @@ func (h *PostgresHandler) getVacuumInfo(ctx context.Context) *PgVacuumInfo {
 			t.LastVacuum = nullTimeStr(lastVacuum)
 			t.LastAutovacuum = nullTimeStr(lastAutovacuum)
 			tables = append(tables, t)
+		}
+		if err := rows.Err(); err != nil {
+			log.Error().Err(err).Msg("Error iterating pg_stat_user_tables rows")
 		}
 		info.TablesByDeadTuples = tables
 	}
