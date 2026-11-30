@@ -1,11 +1,12 @@
-.PHONY: help build run test clean fmt vet lint docker-build docker-run docker-push deps tidy version
+.PHONY: help build run test clean fmt vet lint docker-build docker-run deps tidy version
 
 # Variables
 BINARY_NAME=ilert-mcp-connector
 VERSION?=$(shell git describe --tags --always --dirty 2>/dev/null || echo "dev")
 COMMIT?=$(shell git rev-parse --short HEAD 2>/dev/null || echo "unknown")
-DOCKER_IMAGE?=ghcr.io/ilert/ilert-mcp-connector
-DOCKER_TAG?=latest
+# Local image only: released images are built and pushed by the release workflow.
+DOCKER_IMAGE?=ilert-mcp-connector
+DOCKER_TAG?=dev
 PORT?=8383
 
 # Build flags
@@ -52,13 +53,13 @@ vet: ## Run go vet
 	@echo "Running go vet..."
 	@go vet ./...
 
-lint: ## Run golangci-lint (if installed)
-	@if command -v golangci-lint >/dev/null 2>&1; then \
-		echo "Running golangci-lint..."; \
-		golangci-lint run; \
-	else \
+lint: ## Run golangci-lint
+	@if ! command -v golangci-lint >/dev/null 2>&1; then \
 		echo "golangci-lint not installed. Install it from https://golangci-lint.run/"; \
+		exit 1; \
 	fi
+	@echo "Running golangci-lint..."
+	@golangci-lint run
 
 deps: ## Download dependencies
 	@echo "Downloading dependencies..."
@@ -74,13 +75,12 @@ clean: ## Clean build artifacts
 	@rm -f coverage.out coverage.html
 	@echo "Clean complete"
 
-docker-build: ## Build Docker image
+docker-build: ## Build a local Docker image
 	@echo "Building Docker image..."
 	@docker build \
 		--build-arg VERSION=$(VERSION) \
 		--build-arg COMMIT=$(COMMIT) \
 		-t $(DOCKER_IMAGE):$(DOCKER_TAG) \
-		-t $(DOCKER_IMAGE):$(VERSION) \
 		.
 	@echo "Docker image built: $(DOCKER_IMAGE):$(DOCKER_TAG)"
 
@@ -89,11 +89,6 @@ docker-run: ## Run Docker container
 	@docker run --rm -p $(PORT):8383 \
 		-e PORT=8383 \
 		$(DOCKER_IMAGE):$(DOCKER_TAG)
-
-docker-push: ## Push Docker image to registry
-	@echo "Pushing Docker image..."
-	@docker push $(DOCKER_IMAGE):$(DOCKER_TAG)
-	@docker push $(DOCKER_IMAGE):$(VERSION)
 
 version: ## Show version information
 	@echo "Version: $(VERSION)"

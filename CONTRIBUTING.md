@@ -18,7 +18,7 @@ Do not report security vulnerabilities in issues. Follow the [security policy](S
 
 ### Prerequisites
 
-- Go 1.27 or later, with cgo and a C compiler (the Kafka client links librdkafka)
+- Go 1.27.4 or later, with cgo and a C compiler (the Kafka client links librdkafka)
 - [golangci-lint](https://golangci-lint.run/docs/welcome/install/) v2 (CI uses v2.15.0)
 - Docker, to build the image and to run databases for local testing
 
@@ -31,7 +31,7 @@ make build         # build ./ilert-mcp-connector
 make test          # unit tests with the race detector
 make lint          # golangci-lint
 go run golang.org/x/vuln/cmd/govulncheck@v1.10.0 ./...
-make docker-build  # container image
+make docker-build  # local container image ilert-mcp-connector:dev
 ```
 
 The unit tests need no databases.
