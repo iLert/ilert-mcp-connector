@@ -1,0 +1,84 @@
+name: Bug report
+description: "Report something in the ilert MCP connector that does not work as documented."
+labels:
+  - bug
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for taking the time to report a problem.
+
+        Please remove API keys, integration keys, tokens and passwords from everything you paste here. To report a security vulnerability, follow the [security policy](https://github.com/iLert/ilert-mcp-connector/security/policy) instead of opening an issue.
+  - type: input
+    id: version
+    attributes:
+      label: "Connector version"
+      description: "The image tag you run, for example `0.1.0` (see `GET /version`)."
+      placeholder: "0.1.0"
+    validations:
+      required: true
+  - type: dropdown
+    id: deployment
+    attributes:
+      label: "How do you run the connector?"
+      options:
+        - "Docker"
+        - "Kubernetes"
+        - "Other"
+    validations:
+      required: true
+  - type: checkboxes
+    id: systems
+    attributes:
+      label: "Which systems are affected?"
+      options:
+        - label: "Kafka"
+        - label: "MySQL"
+        - label: "PostgreSQL"
+        - label: "ClickHouse"
+        - label: "Redis"
+        - label: "None in particular"
+  - type: input
+    id: system-versions
+    attributes:
+      label: "Versions of the affected systems"
+      placeholder: "PostgreSQL 16, Kafka 3.9"
+    validations:
+      required: true
+  - type: textarea
+    id: what-happened
+    attributes:
+      label: What happened?
+      description: What you did, and what went wrong.
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: What did you expect?
+    validations:
+      required: true
+  - type: textarea
+    id: reproduce
+    attributes:
+      label: "Steps to reproduce"
+      description: "The request you sent (endpoint and parameters) and the configuration, with secrets removed."
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: "Connector logs"
+      description: "Log output around the failing request. If `AUTH_TOKEN` was not set, the startup log contains a generated token: remove it."
+      render: shell
+    validations:
+      required: false
+  - type: checkboxes
+    id: checks
+    attributes:
+      label: Before you submit
+      options:
+        - label: I searched the [existing issues](https://github.com/iLert/ilert-mcp-connector/issues?q=is%3Aissue) and this is not a duplicate.
+          required: true
+        - label: I removed keys, tokens and other secrets from this report.
+          required: true
