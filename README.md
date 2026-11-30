@@ -123,9 +123,10 @@ curl -H "Authorization: Bearer $AUTH_TOKEN" http://localhost:8383/postgres/datab
 ilert's hosted MCP servers call the connector from the internet, so it must be reachable over a public HTTPS URL. The connector itself serves plain HTTP on `PORT`: put it behind a load balancer, ingress controller or reverse proxy that terminates TLS, and point the MCP server in ilert at that HTTPS URL.
 
 - **Token**: every endpoint except `/health`, `/version` and `/metrics` requires the token in the `Authorization` header, as `Bearer <token>` or as the bare token. Requests without it, or with a different token, get `401`. ilert sends the token you enter as the secret value when you connect the MCP server to an agent.
-- **Set `AUTH_TOKEN`**: without it, the connector generates a random 64-character hex token at startup and writes it to the log. That token changes on every restart and anyone who can read the logs can use it, so set `AUTH_TOKEN` from a secret (for example `openssl rand -hex 32`) for anything other than a quick test.
+- **Set `AUTH_TOKEN` in production**: without it, the connector generates a random 64-character hex token at startup and logs it at `warn` level. That token changes on every restart and anyone who can read the logs can use it, so set `AUTH_TOKEN` from a secret (for example `openssl rand -hex 32`) for anything other than a quick test.
 - **Public endpoints**: `/health`, `/version` and `/metrics` need no token. They expose no data from your systems; restrict them at your proxy if that is not acceptable.
 - **Least privilege**: connect with [database users](#database-users) that have only the grants the connector needs.
+- **Client addresses in logs**: the logs show the address of the peer that connected, such as your load balancer. `X-Forwarded-For` is ignored, because any caller can set it.
 
 ## Endpoints
 
@@ -139,22 +140,22 @@ ilert's hosted MCP servers call the connector from the internet, so it must be r
 | `GET /kafka/topics/:topic` | yes | Partitions of a topic with leader, replicas and ISR |
 | `GET /kafka/consumers` | yes | Consumer groups |
 | `GET /kafka/consumers/:group` | yes | Members of a consumer group |
-| `GET /kafka/consumers/:group/lag` | yes | Committed offset, high watermark and lag per partition |
+| `GET /kafka/consumers/:group/lag` | yes | Committed offset, high watermark and lag of each partition the group has committed an offset for |
 | `GET /mysql/databases` | yes | Databases |
 | `GET /mysql/databases/:database/tables` | yes | Tables of a database |
 | `GET /mysql/databases/:database/tables/:table` | yes | Columns (`DESCRIBE`) and table status |
-| `GET /mysql/metrics` | yes | InnoDB and global status, global variables, process list, replication, connections, lock waits and `SHOW ENGINE INNODB STATUS` |
+| `GET /mysql/metrics` | yes | InnoDB and global status, global variables, process list, replication (replica status, or the binary log position of a primary), connections, lock waits and `SHOW ENGINE INNODB STATUS` |
 | `GET /postgres/databases` | yes | Databases |
 | `GET /postgres/databases/:database/tables` | yes | Tables as `schema.table` |
 | `GET /postgres/databases/:database/tables/:table` | yes | Columns and statistics; `:table` is `schema.table`, or a bare name in `public` |
 | `GET /postgres/metrics` | yes | Sessions, per-database statistics, selected settings, replication, connections, locks and blocked queries, checkpoints, vacuum, long-running and idle-in-transaction sessions (`?session-threshold=<seconds>`, default 60) |
 | `GET /clickhouse/databases` | yes | Databases |
 | `GET /clickhouse/databases/:database/tables` | yes | Tables of a database |
-| `GET /clickhouse/databases/:database/tables/:table` | yes | Columns and table info (engine, rows, bytes, keys) |
-| `GET /clickhouse/metrics` | yes | `system.metrics`, `system.events`, `system.asynchronous_metrics`, replicas, processes, merges and mutations |
-| `GET /redis/databases` | yes | Database numbers (from `CONFIG GET databases`, `[0]` if not allowed) |
+| `GET /clickhouse/databases/:database/tables/:table` | yes | Columns and table info (engine, keys, and rows and bytes where ClickHouse reports them); `404` if the table does not exist |
+| `GET /clickhouse/metrics` | yes | `system.metrics`, `system.events`, `system.asynchronous_metrics`, and replicas, processes, merges and mutations when there are any |
+| `GET /redis/databases` | yes | Database numbers from `CONFIG GET databases`; if `CONFIG` is not allowed, `0` and the databases that hold keys (`INFO keyspace`) |
 | `GET /redis/databases/:database/keys` | yes | One `SCAN` page; `?pattern=` (default `*`) and `?cursor=` (default `0`) |
-| `GET /redis/databases/:database/keys/:key/info` | yes | Type, TTL, size and encoding of a key |
+| `GET /redis/databases/:database/keys/:key/info` | yes | Type, TTL in seconds (`0` if the key does not expire), size and encoding of a key; `size` is the memory usage in bytes (`MEMORY USAGE`) |
 | `GET /redis/databases/:database/values` | yes | Values of up to 20 string keys, `?keys=["a","b"]` (JSON array), each cut at 1 KiB. Only with `REDIS_ENABLE_SENSITIVE_TOOLS=true`, otherwise `403` |
 | `GET /redis/info` | yes | `INFO` as key-value pairs |
 | `GET /redis/metrics` | yes | `INFO` grouped by section |
@@ -174,7 +175,7 @@ All configuration is read from environment variables at startup. Boolean variabl
 | Variable | Default | Description |
 | --- | --- | --- |
 | `PORT` | `8383` | HTTP port, on all interfaces |
-| `AUTH_TOKEN` | generated | Token for the protected endpoints. If unset, a random token is generated and logged at startup |
+| `AUTH_TOKEN` | generated | Token for the protected endpoints. Set it in production: if unset, a random token is generated and logged at `warn` level at startup |
 | `LOG_LEVEL` | `info` | `trace`, `debug`, `info`, `warn`, `error`, `fatal`, `panic` or `disabled`; unknown values mean `info` |
 | `LOG_FORMAT` | console | `json` writes JSON lines to stdout; anything else writes human-readable logs to stderr |
 | `GIN_MODE` | `release` | Mode of the Gin HTTP framework; `debug` adds Gin's debug output |
@@ -266,24 +267,24 @@ Give the connector its own user with only the privileges below. It never needs t
 where noted it never needs to read rows. Keep in mind that the process lists it reads
 (`SHOW PROCESSLIST`, `pg_stat_activity`, `system.processes`) contain the SQL text of other sessions,
 which can include literal values from your data. Without the privileges that show other sessions, the
-metrics endpoints only show the connector's own sessions.
+metrics endpoints show only the connector's own sessions, or hide the SQL text of the others.
 
-### PostgreSQL
+### PostgreSQL user
 
 ```sql
 CREATE USER mcp_connector WITH PASSWORD 'change-me';
-GRANT pg_monitor TO mcp_connector;
+GRANT pg_read_all_stats, pg_read_all_settings TO mcp_connector;
 GRANT CONNECT ON DATABASE app TO mcp_connector;
--- Column definitions of tables owned by other roles. REFERENCES grants no access to rows.
-GRANT REFERENCES ON ALL TABLES IN SCHEMA public TO mcp_connector;
 ```
 
-`pg_monitor` gives access to all sessions and query texts in `pg_stat_activity` and to the replication
-and statistics views. Grant `CONNECT` on every database you want to reach through `:database`.
-`information_schema.columns` only lists columns of tables the user holds some privilege on, hence
-`REFERENCES` (repeat it for other schemas and databases; tables created later need it again).
+`pg_read_all_stats` shows all sessions and their query text in `pg_stat_activity`, and the replication
+and statistics views; `pg_read_all_settings` shows settings such as `data_directory`. `pg_monitor`
+contains both and works too, but also grants `pg_stat_scan_tables`, which the connector does not need.
+Columns are read from the system catalogs, so the user needs no privileges on your tables. Grant
+`CONNECT` on every database you want to reach through `:database` (`PUBLIC` has it unless you revoked
+it).
 
-### MySQL
+### MySQL user
 
 ```sql
 CREATE USER 'mcp_connector'@'%' IDENTIFIED BY 'change-me';
@@ -297,22 +298,41 @@ GRANT SHOW VIEW ON `app`.* TO 'mcp_connector'@'%';
 
 Without `SELECT`, `GET /mysql/databases/:database/tables/:table` returns an error for that database.
 
-### ClickHouse
+### ClickHouse user
 
 ```sql
 CREATE USER mcp_connector IDENTIFIED BY 'change-me';
 GRANT SHOW ON *.* TO mcp_connector;
-GRANT SELECT ON system.* TO mcp_connector;
+GRANT SELECT ON system.databases TO mcp_connector;
+GRANT SELECT ON system.tables TO mcp_connector;
+GRANT SELECT ON system.columns TO mcp_connector;
+GRANT SELECT ON system.metrics TO mcp_connector;
+GRANT SELECT ON system.events TO mcp_connector;
+GRANT SELECT ON system.asynchronous_metrics TO mcp_connector;
+GRANT SELECT ON system.replicas TO mcp_connector;
+GRANT SELECT ON system.processes TO mcp_connector;
+GRANT SELECT ON system.merges TO mcp_connector;
+GRANT SELECT ON system.mutations TO mcp_connector;
 ```
 
-The connector only reads `system` tables. `SHOW` makes databases and tables visible without access to
-their rows.
+The connector only reads these `system` tables. `SHOW` makes databases and tables visible without
+access to their rows. Do not grant `SELECT ON system.*` instead: it includes `system.query_log`, the SQL
+text of past queries of all users.
 
-### Redis and Kafka
+### Redis and Kafka permissions
 
-Redis: the connector runs `PING`, `SCAN`, `TYPE`, `TTL`, `LLEN`, `SCARD`, `ZCARD`, `HLEN`, `XLEN`,
-`MEMORY USAGE`, `OBJECT ENCODING`, `INFO`, `CONFIG GET databases` and, with
-`REDIS_ENABLE_SENSITIVE_TOOLS=true`, `MGET`.
+Redis: the connector runs `PING`, `SELECT`, `SCAN`, `TYPE`, `TTL`, `LLEN`, `SCARD`, `ZCARD`, `HLEN`,
+`XLEN`, `MEMORY USAGE`, `OBJECT ENCODING`, `INFO` and, with `REDIS_ENABLE_SENSITIVE_TOOLS=true`, `MGET`.
+It authenticates as the default user, as there is no username setting. If that user has an ACL, it
+needs at least these rules, plus `+mget` for reading values:
+
+```text
+~* -@all +ping +select +scan +type +ttl +llen +scard +zcard +hlen +xlen +memory|usage +object|encoding +info
+```
+
+The connector also tries `CONFIG GET databases` to list all databases, and lists database `0` and the
+databases that hold keys when `CONFIG` is not allowed. Do not allow `+config|get` for this: it returns
+every setting, including passwords.
 
 Kafka: the connector reads cluster metadata, lists and describes consumer groups, lists offsets, and
 fetches the committed offsets of the group passed to the lag endpoint. It does not produce, consume
@@ -343,8 +363,11 @@ spec:
       labels:
         app: ilert-mcp-connector
     spec:
+      automountServiceAccountToken: false
       securityContext:
         runAsNonRoot: true
+        seccompProfile:
+          type: RuntimeDefault
       containers:
         - name: ilert-mcp-connector
           image: ghcr.io/ilert/ilert-mcp-connector:0.1.0
@@ -371,6 +394,12 @@ spec:
             readOnlyRootFilesystem: true
             capabilities:
               drop: ["ALL"]
+          resources:
+            requests:
+              cpu: 50m
+              memory: 64Mi
+            limits:
+              memory: 256Mi
           livenessProbe:
             httpGet:
               path: /health
@@ -396,9 +425,9 @@ The probes use `/health` because `/ready` needs the token and connects to every 
 each call. Expose the Service through an Ingress or load balancer with a TLS certificate, as described in
 [Security and network access](#security-and-network-access).
 
-The image runs as the unprivileged user `10001:10001` and writes no files, so a read-only root file
-system works. Files you mount, such as Kafka client certificates or a PostgreSQL CA, must be readable
-by that user.
+The pod settings meet the Kubernetes `restricted` Pod Security Standard. The image runs as the
+unprivileged user `10001:10001` and writes no files, so a read-only root file system works. Files you
+mount, such as Kafka client certificates or a PostgreSQL CA, must be readable by that user.
 
 ## Versioning
 

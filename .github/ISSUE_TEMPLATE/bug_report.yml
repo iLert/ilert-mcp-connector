@@ -8,7 +8,7 @@ body:
       value: |
         Thanks for taking the time to report a problem.
 
-        Please remove API keys, integration keys, tokens and passwords from everything you paste here. To report a security vulnerability, follow the [security policy](https://github.com/iLert/ilert-mcp-connector/security/policy) instead of opening an issue.
+        Please remove tokens and passwords from everything you paste here. To report a security vulnerability, follow the [security policy](https://github.com/iLert/ilert-mcp-connector/security/policy) instead of opening an issue.
   - type: input
     id: version
     attributes:
@@ -80,5 +80,5 @@ body:
       options:
         - label: I searched the [existing issues](https://github.com/iLert/ilert-mcp-connector/issues?q=is%3Aissue) and this is not a duplicate.
           required: true
-        - label: I removed keys, tokens and other secrets from this report.
+        - label: I removed tokens, passwords and other secrets from this report.
           required: true
