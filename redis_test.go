@@ -5,6 +5,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"reflect"
 	"strconv"
 	"strings"
 	"testing"
@@ -122,4 +123,25 @@ func tooManyKeysJSON(n int) string {
 	}
 	b, _ := json.Marshal(keys)
 	return string(b)
+}
+
+func TestKeyspaceDatabases(t *testing.T) {
+	tests := []struct {
+		name string
+		info string
+		want []int
+	}{
+		{"empty keyspace", "# Keyspace\r\n", []int{0}},
+		{"databases with keys", "# Keyspace\r\ndb0:keys=10,expires=1,avg_ttl=0,subexpiry=0\r\ndb12:keys=1,expires=0,avg_ttl=0,subexpiry=0\r\ndb3:keys=2,expires=0,avg_ttl=0\r\n", []int{0, 3, 12}},
+		{"database 0 without keys", "# Keyspace\r\ndb1:keys=1,expires=0,avg_ttl=0\r\n", []int{0, 1}},
+		{"other lines", "# Keyspace\r\ndbx:keys=1\r\nfoo:bar\r\n", []int{0}},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := keyspaceDatabases(tt.info); !reflect.DeepEqual(got, tt.want) {
+				t.Errorf("keyspaceDatabases() = %v, want %v", got, tt.want)
+			}
+		})
+	}
 }

@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -397,12 +398,20 @@ func (h *RedisHandler) GetDatabases(c *gin.Context) {
 	defer cancel()
 
 	configMap, err := client.ConfigGet(ctx, "databases").Result()
-	recordRedisOperation("get_databases", err)
 	if err != nil {
-		log.Debug().Err(err).Msg("CONFIG command not available, using default database 0")
-		c.JSON(http.StatusOK, RedisDatabasesResponse{Databases: []int{0}})
+		// CONFIG is often not permitted (ACLs, managed services): list the databases that hold keys.
+		log.Debug().Err(err).Msg("CONFIG command not available, using the databases in INFO keyspace")
+		keyspace, err := client.Info(ctx, "keyspace").Result()
+		recordRedisOperation("get_databases", err)
+		if err != nil {
+			log.Error().Err(err).Msg("Failed to get Redis INFO keyspace")
+			c.JSON(http.StatusInternalServerError, ErrorResponse{Error: err.Error()})
+			return
+		}
+		c.JSON(http.StatusOK, RedisDatabasesResponse{Databases: keyspaceDatabases(keyspace)})
 		return
 	}
+	recordRedisOperation("get_databases", nil)
 
 	databases := []int{}
 	if dbCountStr, ok := configMap["databases"]; ok {
@@ -418,4 +427,21 @@ func (h *RedisHandler) GetDatabases(c *gin.Context) {
 	}
 
 	c.JSON(http.StatusOK, RedisDatabasesResponse{Databases: databases})
+}
+
+// keyspaceDatabases returns the numbers of the databases listed in the keyspace section of INFO,
+// which only lists databases that hold keys, plus database 0.
+func keyspaceDatabases(info string) []int {
+	databases := []int{0}
+	for _, line := range strings.Split(info, "\n") {
+		name, _, found := strings.Cut(strings.TrimSpace(line), ":")
+		if !found || !strings.HasPrefix(name, "db") {
+			continue
+		}
+		if n, err := strconv.Atoi(strings.TrimPrefix(name, "db")); err == nil && n > 0 {
+			databases = append(databases, n)
+		}
+	}
+	sort.Ints(databases)
+	return databases
 }
