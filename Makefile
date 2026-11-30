@@ -110,7 +110,7 @@ dev: ## Run in development mode with hot reload (requires air)
 		echo "Running with air (hot reload)..."; \
 		air; \
 	else \
-		echo "air not installed. Install it: go install github.com/cosmtrek/air@latest"; \
+		echo "air not installed. Install it: go install github.com/air-verse/air@latest"; \
 		echo "Falling back to regular run..."; \
 		make run; \
 	fi
