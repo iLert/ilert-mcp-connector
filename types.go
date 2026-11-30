@@ -362,7 +362,6 @@ type ClickHouseColumnInfo struct {
 	DefaultExpr *string `json:"defaultExpr,omitempty"`
 	Comment     *string `json:"comment,omitempty"`
 	CodecExpr   *string `json:"codecExpr,omitempty"`
-	TTLExpr     *string `json:"ttlExpr,omitempty"`
 }
 
 type ClickHouseTableInfo struct {

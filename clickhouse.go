@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"fmt"
+	"math"
 	"net/http"
 	"time"
 
@@ -103,6 +104,12 @@ func (h *ClickHouseHandler) GetDatabases(c *gin.Context) {
 		databases = append(databases, dbName)
 	}
 
+	if err := rows.Err(); err != nil {
+		log.Error().Err(err).Msg("Error iterating database rows")
+		c.JSON(http.StatusInternalServerError, ErrorResponse{Error: err.Error()})
+		return
+	}
+
 	c.JSON(http.StatusOK, DatabasesResponse{Databases: databases})
 }
 
@@ -141,6 +148,12 @@ func (h *ClickHouseHandler) GetTables(c *gin.Context) {
 		tables = append(tables, tableName)
 	}
 
+	if err := rows.Err(); err != nil {
+		log.Error().Err(err).Str("database", database).Msg("Error iterating table rows")
+		c.JSON(http.StatusInternalServerError, ErrorResponse{Error: err.Error()})
+		return
+	}
+
 	c.JSON(http.StatusOK, TablesResponse{
 		Database: database,
 		Tables:   tables,
@@ -168,7 +181,7 @@ func (h *ClickHouseHandler) DescribeTable(c *gin.Context) {
 
 	query := `
 		SELECT
-			name, type, default_kind, default_expression, comment, codec_expression, ttl_expression
+			name, type, default_kind, default_expression, comment, compression_codec
 		FROM system.columns
 		WHERE database = ? AND table = ?
 		ORDER BY position
@@ -186,9 +199,9 @@ func (h *ClickHouseHandler) DescribeTable(c *gin.Context) {
 	columns := make([]ClickHouseColumnInfo, 0)
 	for rows.Next() {
 		var col ClickHouseColumnInfo
-		var defaultKind, defaultExpr, comment, codecExpr, ttlExpr *string
+		var defaultKind, defaultExpr, comment, codecExpr *string
 
-		err := rows.Scan(&col.Name, &col.Type, &defaultKind, &defaultExpr, &comment, &codecExpr, &ttlExpr)
+		err := rows.Scan(&col.Name, &col.Type, &defaultKind, &defaultExpr, &comment, &codecExpr)
 		if err != nil {
 			log.Error().Err(err).Str("database", database).Str("table", table).Msg("Failed to scan table column")
 			c.JSON(http.StatusInternalServerError, ErrorResponse{Error: err.Error()})
@@ -207,11 +220,14 @@ func (h *ClickHouseHandler) DescribeTable(c *gin.Context) {
 		if codecExpr != nil && *codecExpr != "" {
 			col.CodecExpr = codecExpr
 		}
-		if ttlExpr != nil && *ttlExpr != "" {
-			col.TTLExpr = ttlExpr
-		}
 
 		columns = append(columns, col)
+	}
+
+	if err := rows.Err(); err != nil {
+		log.Error().Err(err).Str("database", database).Str("table", table).Msg("Error iterating table column rows")
+		c.JSON(http.StatusInternalServerError, ErrorResponse{Error: err.Error()})
+		return
 	}
 
 	// Get table info
@@ -269,10 +285,13 @@ func (h *ClickHouseHandler) GetMetrics(c *gin.Context) {
 		metricsMap := make(map[string]float64)
 		for metricsRows.Next() {
 			var metric string
-			var value float64
+			var value int64 // system.metrics.value is Int64
 			if err := metricsRows.Scan(&metric, &value); err == nil {
-				metricsMap[metric] = value
+				metricsMap[metric] = float64(value)
 			}
+		}
+		if err := metricsRows.Err(); err != nil {
+			log.Error().Err(err).Msg("Error iterating ClickHouse system.metrics rows")
 		}
 		metrics.Metrics = metricsMap
 	}
@@ -289,6 +308,9 @@ func (h *ClickHouseHandler) GetMetrics(c *gin.Context) {
 				eventsMap[event] = value
 			}
 		}
+		if err := eventsRows.Err(); err != nil {
+			log.Error().Err(err).Msg("Error iterating ClickHouse system.events rows")
+		}
 		metrics.Events = eventsMap
 	}
 
@@ -300,9 +322,13 @@ func (h *ClickHouseHandler) GetMetrics(c *gin.Context) {
 		for asyncRows.Next() {
 			var metric string
 			var value float64
-			if err := asyncRows.Scan(&metric, &value); err == nil {
+			// NaN and ±Inf (e.g. DiskAvailable on some disks) cannot be encoded as JSON.
+			if err := asyncRows.Scan(&metric, &value); err == nil && isFinite(value) {
 				asyncMap[metric] = value
 			}
+		}
+		if err := asyncRows.Err(); err != nil {
+			log.Error().Err(err).Msg("Error iterating ClickHouse system.asynchronous_metrics rows")
 		}
 		metrics.AsynchronousMetrics = asyncMap
 	}
@@ -333,6 +359,9 @@ func (h *ClickHouseHandler) GetMetrics(c *gin.Context) {
 				replicas = append(replicas, replica)
 			}
 		}
+		if err := replicasRows.Err(); err != nil {
+			log.Error().Err(err).Msg("Error iterating ClickHouse system.replicas rows")
+		}
 		if len(replicas) > 0 {
 			metrics.Replicas = replicas
 		}
@@ -360,6 +389,9 @@ func (h *ClickHouseHandler) GetMetrics(c *gin.Context) {
 				processes = append(processes, process)
 			}
 		}
+		if err := processesRows.Err(); err != nil {
+			log.Error().Err(err).Msg("Error iterating ClickHouse system.processes rows")
+		}
 		if len(processes) > 0 {
 			metrics.Processes = processes
 		}
@@ -385,6 +417,9 @@ func (h *ClickHouseHandler) GetMetrics(c *gin.Context) {
 			if err == nil {
 				merges = append(merges, merge)
 			}
+		}
+		if err := mergesRows.Err(); err != nil {
+			log.Error().Err(err).Msg("Error iterating ClickHouse system.merges rows")
 		}
 		if len(merges) > 0 {
 			metrics.Merges = merges
@@ -422,6 +457,9 @@ func (h *ClickHouseHandler) GetMetrics(c *gin.Context) {
 				mutations = append(mutations, mutation)
 			}
 		}
+		if err := mutationsRows.Err(); err != nil {
+			log.Error().Err(err).Msg("Error iterating ClickHouse system.mutations rows")
+		}
 		if len(mutations) > 0 {
 			metrics.Mutations = mutations
 		}
@@ -429,4 +467,8 @@ func (h *ClickHouseHandler) GetMetrics(c *gin.Context) {
 
 	recordClickHouseOperation("get_metrics", nil)
 	c.JSON(http.StatusOK, metrics)
+}
+
+func isFinite(v float64) bool {
+	return !math.IsNaN(v) && !math.IsInf(v, 0)
 }
