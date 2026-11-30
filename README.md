@@ -1,14 +1,71 @@
-# ilert MCP Connector
+<p align="center">
+  <a href="https://www.ilert.com">
+    <picture>
+      <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/iLert/ilert-mcp-connector/HEAD/.github/assets/ilert-logo-dark-mode.svg">
+      <img alt="ilert" src="https://raw.githubusercontent.com/iLert/ilert-mcp-connector/HEAD/.github/assets/ilert-logo.svg" width="160">
+    </picture>
+  </a>
+</p>
 
-[![CI](https://github.com/iLert/ilert-mcp-connector/actions/workflows/ci.yml/badge.svg?branch=master)](https://github.com/iLert/ilert-mcp-connector/actions/workflows/ci.yml)
+<h1 align="center">ilert MCP connector</h1>
 
-The ilert MCP Connector is a small HTTP service that you run inside your own network, next to your
-Kafka, MySQL, PostgreSQL, ClickHouse and Redis. It connects to them with credentials you provide and
-answers a fixed set of read-only questions about them as JSON: topics and consumer lag, databases,
-tables and column definitions, server metrics, running queries, replication state and Redis keys. It
-is designed to be used with ilert and MCP servers, so that an AI agent can inspect these systems during
-an incident without direct access to them. Callers cannot send their own SQL or commands, and every
-endpoint except the health, version and metrics endpoints requires a token.
+<p align="center">
+  Read-only access for ilert's AI agents to the Kafka, MySQL, PostgreSQL, ClickHouse and Redis in your own network.
+</p>
+
+<p align="center">
+  <a href="https://github.com/iLert/ilert-mcp-connector/actions/workflows/ci.yml"><img alt="CI" src="https://github.com/iLert/ilert-mcp-connector/actions/workflows/ci.yml/badge.svg?branch=master"></a>
+  <a href="https://github.com/iLert/ilert-mcp-connector/releases/latest"><img alt="Latest release" src="https://img.shields.io/github/v/release/iLert/ilert-mcp-connector?sort=semver"></a>
+  <a href="https://github.com/iLert/ilert-mcp-connector/pkgs/container/ilert-mcp-connector"><img alt="Container image" src="https://img.shields.io/badge/image-ghcr.io-blue"></a>
+  <a href="LICENSE"><img alt="License: Apache-2.0" src="https://img.shields.io/badge/license-Apache--2.0-blue"></a>
+</p>
+
+<p align="center">
+  <a href="#quick-start">Quick start</a> ·
+  <a href="#configuration">Configuration</a> ·
+  <a href="#endpoints">Endpoints</a> ·
+  <a href="https://docs.ilert.com/ai-and-agents/mcp/ilert-mcp-connector">ilert docs</a> ·
+  <a href="CONTRIBUTING.md">Contributing</a>
+</p>
+
+---
+
+The ilert MCP connector is a small service you run in your own network, next to systems that have no public endpoint. ilert's hosted MCP servers call it over HTTPS with a token when an AI agent investigates an incident, and it answers a fixed set of read-only questions as JSON: topics and consumer lag, databases, tables and columns, server metrics, running queries, replication state and Redis keys. Callers cannot send their own SQL or commands.
+
+```mermaid
+flowchart LR
+  agent["ilert AI agent"] --> mcp["ilert-hosted MCP server"]
+  mcp -- "HTTPS + token" --> proxy["Your load balancer or ingress"]
+  subgraph net["Your network"]
+    proxy --> connector["ilert MCP connector"]
+    connector --> kafka["Kafka"]
+    connector --> mysql["MySQL"]
+    connector --> postgres["PostgreSQL"]
+    connector --> clickhouse["ClickHouse"]
+    connector --> redis["Redis"]
+  end
+```
+
+## Features
+
+- **Read-only by design**: a fixed set of endpoints, no SQL or commands from callers. Kafka lookups never create topics, and reading Redis values must be switched on explicitly.
+- **One deployment for every system**: each system is off until you enable it, and only the endpoints of enabled systems exist.
+- **Token authentication** on every endpoint that touches your systems.
+- **Least privilege**: [database users](#database-users) with the minimum grants for each system.
+- **Observable**: `/health` for probes, `/ready` with a check per system, and Prometheus metrics.
+- **Hardened image**: runs as a non-root user, works with a read-only root filesystem, and is published with build provenance and an SBOM.
+
+## Contents
+
+- [Requirements](#requirements)
+- [Install](#install) and [Quick start](#quick-start)
+- [Security and network access](#security-and-network-access)
+- [Endpoints](#endpoints)
+- [Configuration](#configuration)
+- [Database users](#database-users)
+- [Kubernetes example](#kubernetes-example)
+- [Versioning](#versioning)
+- [Contributing](#contributing), [Support](#support), [License](#license)
 
 ## Requirements
 
@@ -61,19 +118,14 @@ curl -H "Authorization: Bearer $AUTH_TOKEN" http://localhost:8383/postgres/datab
 
 `/ready` connects to every enabled system and reports `ok` or the error for each one.
 
-## Authentication
+## Security and network access
 
-Every endpoint except `/health`, `/version` and `/metrics` requires the token in the `Authorization`
-header, either as `Bearer <token>` or as the bare token. Requests without it, or with a different
-token, get `401`.
+ilert's hosted MCP servers call the connector from the internet, so it must be reachable over a public HTTPS URL. The connector itself serves plain HTTP on `PORT`: put it behind a load balancer, ingress controller or reverse proxy that terminates TLS, and point the MCP server in ilert at that HTTPS URL.
 
-The token comes from `AUTH_TOKEN`. If `AUTH_TOKEN` is not set, the connector generates a random
-64-character hex token at startup and writes it to the log. That token changes on every restart and
-anyone who can read the logs can use it, so set `AUTH_TOKEN` (from a secret) for anything other than
-a quick test.
-
-The connector serves plain HTTP. Do not expose it to the internet; put it behind a TLS-terminating
-proxy or keep it on an internal network that only the MCP server can reach.
+- **Token**: every endpoint except `/health`, `/version` and `/metrics` requires the token in the `Authorization` header, as `Bearer <token>` or as the bare token. Requests without it, or with a different token, get `401`. ilert sends the token you enter as the secret value when you connect the MCP server to an agent.
+- **Set `AUTH_TOKEN`**: without it, the connector generates a random 64-character hex token at startup and writes it to the log. That token changes on every restart and anyone who can read the logs can use it, so set `AUTH_TOKEN` from a secret (for example `openssl rand -hex 32`) for anything other than a quick test.
+- **Public endpoints**: `/health`, `/version` and `/metrics` need no token. They expose no data from your systems; restrict them at your proxy if that is not acceptable.
+- **Least privilege**: connect with [database users](#database-users) that have only the grants the connector needs.
 
 ## Endpoints
 
@@ -341,7 +393,8 @@ spec:
 ```
 
 The probes use `/health` because `/ready` needs the token and connects to every enabled system on
-each call.
+each call. Expose the Service through an Ingress or load balancer with a TLS certificate, as described in
+[Security and network access](#security-and-network-access).
 
 The image runs as the unprivileged user `10001:10001` and writes no files, so a read-only root file
 system works. Files you mount, such as Kafka client certificates or a PostgreSQL CA, must be readable
@@ -368,36 +421,16 @@ docker buildx imagetools inspect ghcr.io/ilert/ilert-mcp-connector:0.1.0 --forma
 
 `GET /version` returns the version and commit of a running connector.
 
-## Development
+## Contributing
 
-```sh
-make build   # build the binary
-make test    # go test -race ./...
-make lint    # golangci-lint (configuration in .golangci.yml)
-make run     # run locally with the environment of your shell
-make help    # all targets
-```
-
-CI (`.github/workflows/ci.yml`) runs the build, `go vet`, the tests with the race detector,
-golangci-lint, govulncheck and a Docker build with a smoke test on every pull request and on `master`.
-
-To release, push a version tag from `master`:
-
-```sh
-git tag v0.1.0
-git push origin v0.1.0
-```
-
-`.github/workflows/release.yml` then runs the same checks, builds and pushes the image, and creates
-the GitHub release with generated notes.
+Bug reports, feature requests and pull requests are welcome. See [CONTRIBUTING.md](CONTRIBUTING.md) for how to build, test and run the connector locally, and the [Code of Conduct](CODE_OF_CONDUCT.md).
 
 ## Support
 
-- Bugs and feature requests: [GitHub issues](https://github.com/iLert/ilert-mcp-connector/issues).
-- ilert customers: [support@ilert.com](mailto:support@ilert.com), see
-  [contact options](https://docs.ilert.com/knowledge-base/contact).
-- Security issues: see [SECURITY.md](SECURITY.md). Please do not open a public issue.
+- **Bugs and feature requests**: [GitHub issues](https://github.com/iLert/ilert-mcp-connector/issues/new/choose).
+- **ilert customers**: [support@ilert.com](mailto:support@ilert.com), see [contact options](https://docs.ilert.com/knowledge-base/contact).
+- **Security vulnerabilities**: please report them privately, as described in [SECURITY.md](SECURITY.md).
 
 ## License
 
-Apache License 2.0, see [LICENSE](LICENSE).
+Licensed under the [Apache License, Version 2.0](LICENSE).
