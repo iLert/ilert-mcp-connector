@@ -36,6 +36,11 @@ func main() {
 	checkToolConnectivity(cfg)
 
 	router := gin.New()
+	// Log the address of the peer that connected, not a client address taken from X-Forwarded-For,
+	// which any caller can set.
+	if err := router.SetTrustedProxies(nil); err != nil {
+		log.Fatal().Err(err).Msg("Failed to configure trusted proxies")
+	}
 	router.Use(gin.Recovery())
 	router.Use(AccessLogMiddleware())
 
@@ -125,6 +130,14 @@ func main() {
 
 	log.Info().Msg("Shutting down server...")
 
+	// Stop accepting requests and let running ones finish before the clients they use are closed.
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	shutdownErr := srv.Shutdown(ctx)
+	cancel()
+	if shutdownErr != nil {
+		log.Error().Err(shutdownErr).Msg("Server forced to shutdown")
+	}
+
 	if kafkaHandler != nil && kafkaHandler.adminClient != nil {
 		kafkaHandler.adminClient.Close()
 		log.Debug().Msg("Kafka admin client closed")
@@ -154,10 +167,7 @@ func main() {
 		}
 	}
 
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-	if err := srv.Shutdown(ctx); err != nil {
-		log.Error().Err(err).Msg("Server forced to shutdown")
+	if shutdownErr != nil {
 		os.Exit(1)
 	}
 
