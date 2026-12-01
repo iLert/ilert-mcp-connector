@@ -125,7 +125,7 @@ type ProcessInfo struct {
 type ReplicationStatus struct {
 	MasterHost          *string `json:"masterHost,omitempty"`
 	MasterUser          *string `json:"masterUser,omitempty"`
-	MasterPort          *int    `json:"masterPort,omitempty"`
+	MasterPort          *int64  `json:"masterPort,omitempty"`
 	SlaveIORunning      *string `json:"slaveIORunning,omitempty"`
 	SlaveSQLRunning     *string `json:"slaveSQLRunning,omitempty"`
 	SecondsBehindMaster *int64  `json:"secondsBehindMaster,omitempty"`

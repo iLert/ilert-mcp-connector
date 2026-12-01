@@ -451,6 +451,7 @@ func replicaStatusFromRow(row map[string]interface{}) *ReplicationStatus {
 	status := &ReplicationStatus{
 		MasterHost:          rowString(row, "Source_Host", "Master_Host"),
 		MasterUser:          rowString(row, "Source_User", "Master_User"),
+		MasterPort:          rowInt64(row, "Source_Port", "Master_Port"),
 		SlaveIORunning:      rowString(row, "Replica_IO_Running", "Slave_IO_Running"),
 		SlaveSQLRunning:     rowString(row, "Replica_SQL_Running", "Slave_SQL_Running"),
 		SecondsBehindMaster: rowInt64(row, "Seconds_Behind_Source", "Seconds_Behind_Master"),
@@ -460,10 +461,6 @@ func replicaStatusFromRow(row map[string]interface{}) *ReplicationStatus {
 		RelayLogPos:         rowInt64(row, "Relay_Log_Pos"),
 		LastIOError:         rowString(row, "Last_IO_Error"),
 		LastSQLError:        rowString(row, "Last_SQL_Error"),
-	}
-	if port := rowInt64(row, "Source_Port", "Master_Port"); port != nil {
-		p := int(*port)
-		status.MasterPort = &p
 	}
 
 	// Only return if we got some meaningful data
