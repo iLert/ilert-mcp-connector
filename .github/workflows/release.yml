@@ -14,9 +14,15 @@ concurrency:
 env:
   IMAGE: ghcr.io/ilert/ilert-mcp-connector
 
+defaults:
+  run:
+    shell: bash # with -o pipefail, so a failing command in a pipeline fails the step
+
 jobs:
   check:
     name: Check the tag
+    # Deleting a tag also sends a push event; nothing is released for it.
+    if: ${{ !github.event.deleted }}
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
@@ -88,11 +94,20 @@ jobs:
           if [[ "$prerelease" == false && "$TAG" == "$newest" ]]; then
             latest=true
           fi
-          echo "Tag ${TAG}: prerelease=${prerelease}, newest release=${newest}, latest=${latest}"
+          # Likewise, MAJOR.MINOR follows the highest release of its line.
+          minor=false
+          if [[ "$prerelease" == false ]]; then
+            newest_patch="$(git tag --list "${TAG%.*}.*" | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' | sort -V | tail -n 1)"
+            if [[ "$TAG" == "$newest_patch" ]]; then
+              minor=true
+            fi
+          fi
+          echo "Tag ${TAG}: prerelease=${prerelease}, newest release=${newest}, latest=${latest}, MAJOR.MINOR=${minor}"
           {
             echo "version=${TAG#v}"
             echo "prerelease=${prerelease}"
             echo "latest=${latest}"
+            echo "minor=${minor}"
           } >> "$GITHUB_OUTPUT"
 
       - name: Docker metadata
@@ -105,7 +120,7 @@ jobs:
             latest=false
           tags: |
             type=semver,pattern={{version}}
-            type=semver,pattern={{major}}.{{minor}}
+            type=semver,pattern={{major}}.{{minor}},enable=${{ steps.tag.outputs.minor == 'true' }}
             type=raw,value=latest,enable=${{ steps.tag.outputs.latest == 'true' }}
 
       - name: Set up Docker Buildx
@@ -117,6 +132,16 @@ jobs:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
+
+      # A published version is not rebuilt, for example by re-running an old release.
+      - name: Check that the version is not published yet
+        env:
+          VERSION: ${{ steps.tag.outputs.version }}
+        run: |
+          if docker buildx imagetools inspect "$IMAGE:$VERSION" > /dev/null 2>&1; then
+            echo "::error::$IMAGE:$VERSION exists already. Release a new version instead."
+            exit 1
+          fi
 
       - name: Build and push
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
