@@ -144,7 +144,7 @@ ilert's hosted MCP servers call the connector from the internet, so it must be r
 | `GET /mysql/databases` | yes | Databases |
 | `GET /mysql/databases/:database/tables` | yes | Tables of a database |
 | `GET /mysql/databases/:database/tables/:table` | yes | Columns (`DESCRIBE`) and table status |
-| `GET /mysql/metrics` | yes | InnoDB and global status, global variables, process list, replication (replica status, or the binary log position of a primary), connections, lock waits and `SHOW ENGINE INNODB STATUS` |
+| `GET /mysql/metrics` | yes | InnoDB and global status, global variables, process list, replication (replica status, or the binary log position of a primary), connections, lock waits, `SHOW ENGINE INNODB STATUS` and its latest detected deadlock (`deadlocks`) |
 | `GET /postgres/databases` | yes | Databases |
 | `GET /postgres/databases/:database/tables` | yes | Tables as `schema.table` |
 | `GET /postgres/databases/:database/tables/:table` | yes | Columns and statistics; `:table` is `schema.table`, or a bare name in `public` |
@@ -265,8 +265,9 @@ Connections to Redis are not encrypted, and there is no setting for an ACL usern
 
 Give the connector its own user with only the privileges below. It never needs to write, and except
 where noted it never needs to read rows. Keep in mind that the process lists it reads
-(`SHOW PROCESSLIST`, `pg_stat_activity`, `system.processes`) contain the SQL text of other sessions,
-which can include literal values from your data. Without the privileges that show other sessions, the
+(`SHOW PROCESSLIST`, `pg_stat_activity`, `system.processes`) and the InnoDB status
+(`SHOW ENGINE INNODB STATUS`) contain the SQL text of other sessions, which can include literal values
+from your data. Without the privileges that show other sessions, the
 metrics endpoints show only the connector's own sessions, or hide the SQL text of the others.
 
 ### PostgreSQL user
@@ -280,7 +281,8 @@ GRANT CONNECT ON DATABASE app TO mcp_connector;
 `pg_read_all_stats` shows all sessions and their query text in `pg_stat_activity`, and the replication
 and statistics views; `pg_read_all_settings` shows settings such as `data_directory`. `pg_monitor`
 contains both and works too, but also grants `pg_stat_scan_tables`, which the connector does not need.
-Columns are read from the system catalogs, so the user needs no privileges on your tables. Grant
+Columns are read from the system catalogs, so the user needs no privileges on your tables; this needs
+PostgreSQL 12 or later, and on older versions the columns of a table cannot be read. Grant
 `CONNECT` on every database you want to reach through `:database` (`PUBLIC` has it unless you revoked
 it).
 
