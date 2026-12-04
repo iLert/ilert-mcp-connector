@@ -1,11 +1,16 @@
 package main
 
 import (
+	"bytes"
 	"reflect"
+	"strings"
+	"sync"
 	"testing"
+	"time"
 
 	"github.com/confluentinc/confluent-kafka-go/v2/kafka"
 	"github.com/rs/zerolog"
+	"github.com/rs/zerolog/log"
 )
 
 func TestBuildKafkaConfigMapDisablesTopicAutoCreation(t *testing.T) {
@@ -22,6 +27,70 @@ func TestBuildKafkaConfigMapForwardsLogs(t *testing.T) {
 	}
 	if got, ok := configMap["go.logs.channel"].(chan kafka.LogEvent); !ok || got != kafkaLogChan {
 		t.Errorf("go.logs.channel = %v, want kafkaLogChan", configMap["go.logs.channel"])
+	}
+}
+
+// lockedBuffer is a bytes.Buffer that the log goroutine and the test can use at the same time.
+type lockedBuffer struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (b *lockedBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.Write(p)
+}
+
+func (b *lockedBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.String()
+}
+
+var (
+	kafkaTestLog     = &lockedBuffer{}
+	kafkaTestLogOnce sync.Once
+)
+
+// The admin clients and the lag endpoint's consumer write their librdkafka log lines through the
+// connector's logger. Nothing listens on 127.0.0.1:1, so librdkafka logs the failed connections.
+func TestKafkaClientLogsReachTheLogger(t *testing.T) {
+	// Set once and never restored: the log goroutine may still be writing lines of closed clients,
+	// also from an earlier run of this test with -count.
+	kafkaTestLogOnce.Do(func() { log.Logger = zerolog.New(kafkaTestLog) })
+	start := len(kafkaTestLog.String())
+	config := KafkaConfig{Brokers: []string{"127.0.0.1:1"}, ClientID: "log-test"}
+
+	adminConfig := buildKafkaConfigMap(config, 1000)
+	admin, err := kafka.NewAdminClient(&adminConfig)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer admin.Close()
+
+	consumerConfig := buildKafkaConfigMap(config, 1000)
+	consumerConfig["group.id"] = "log-test"
+	consumerConfig["enable.auto.commit"] = false
+	consumer, err := kafka.NewConsumer(&consumerConfig)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer consumer.Close()
+
+	deadline := time.Now().Add(15 * time.Second)
+	for {
+		lines := kafkaTestLog.String()[start:]
+		if strings.Contains(lines, "#producer-") && strings.Contains(lines, "#consumer-") {
+			if !strings.Contains(lines, `"component":"librdkafka"`) {
+				t.Errorf("librdkafka lines without the component field:\n%s", lines)
+			}
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("no librdkafka lines from both the admin client (#producer-) and the consumer (#consumer-) within 15 seconds:\n%s", lines)
+		}
+		time.Sleep(100 * time.Millisecond)
 	}
 }
 
