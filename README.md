@@ -157,15 +157,16 @@ ilert's hosted MCP servers call the connector from the internet, so it must be r
 | `GET /clickhouse/metrics` | yes | `system.metrics`, `system.events`, `system.asynchronous_metrics`, and replicas, processes, merges and mutations when there are any |
 | `GET /redis/databases` | yes | Database numbers from `CONFIG GET databases`; if `CONFIG` is not allowed, `0` and the databases that hold keys (`INFO keyspace`) |
 | `GET /redis/databases/:database/keys` | yes | One `SCAN` page; `?pattern=` (default `*`) and `?cursor=` (default `0`) |
-| `GET /redis/databases/:database/keys/:key/info` | yes | Type, TTL in seconds (`0` if the key does not expire), size and encoding of a key; `size` is the memory usage in bytes (`MEMORY USAGE`) or, if that command fails, the number of elements of a list, set, sorted set, hash or stream, and otherwise `0`. A key that does not exist has the type `none` |
+| `GET /redis/databases/:database/keys/:key/info` | yes | Type, TTL in seconds (`0` if the key does not expire), size and encoding of a key (see below). A key that does not exist has the type `none` |
 | `GET /redis/databases/:database/values` | yes | Values of up to 20 string keys, `?keys=["a","b"]` (JSON array), each cut at 1 KiB. Only with `REDIS_ENABLE_SENSITIVE_TOOLS=true`, otherwise `403` |
 | `GET /redis/info` | yes | `INFO` as key-value pairs |
 | `GET /redis/metrics` | yes | The `INFO` sections Server, Clients, Memory, Persistence, Stats, Replication, CPU and Keyspace |
 
-The endpoints of a system only exist when that system is enabled.
-
-For PostgreSQL, a `:database` other than `POSTGRES_DATABASE` gets its own short-lived connection, so
-the user needs `CONNECT` on that database. Database names in that path must match `[a-zA-Z0-9_-]+`.
+- The endpoints of a system only exist when that system is enabled.
+- For PostgreSQL, a `:database` other than `POSTGRES_DATABASE` gets its own short-lived connection, so the user
+  needs `CONNECT` on that database. Database names in that path must match `[a-zA-Z0-9_-]+`.
+- The `size` of a Redis key is its memory usage in bytes (`MEMORY USAGE`). If that command fails, it is the
+  number of elements of a list, set, sorted set, hash or stream, and otherwise `0`.
 
 ## Configuration
 
@@ -177,10 +178,15 @@ All configuration is read from environment variables at startup. Boolean variabl
 | Variable | Default | Description |
 | --- | --- | --- |
 | `PORT` | `8383` | HTTP port, on all interfaces |
-| `AUTH_TOKEN` | generated | Token for the protected endpoints. Set it in production: if unset, a random token is generated and logged at `warn` level at startup, so with a `LOG_LEVEL` above `warn` it is not shown |
-| `LOG_LEVEL` | `info` | `trace`, `debug`, `info`, `warn`, `error`, `fatal`, `panic` or `disabled` (case-insensitive). zerolog's level numbers work too: `-1` (`trace`) to `5` (`panic`); `6` or higher silences all logs, and below `-1` acts as `trace`. Other values, including numbers outside `-128` to `127`, mean `info` |
+| `AUTH_TOKEN` | generated | Token for the protected endpoints. Set it in production (see below) |
+| `LOG_LEVEL` | `info` | `trace`, `debug`, `info`, `warn`, `error`, `fatal`, `panic` or `disabled` (case-insensitive), or a level number (see below) |
 | `LOG_FORMAT` | console | `json` writes JSON lines to stdout; anything else writes human-readable logs to stderr. This includes the Kafka client's own log lines |
 | `GIN_MODE` | `release` | Mode of the Gin HTTP framework: `debug`, `release` or `test`, in lower case. `debug` adds Gin's debug output; other values stop the connector at startup |
+
+- Without `AUTH_TOKEN`, a random token is generated and logged at `warn` level at startup, so with a `LOG_LEVEL`
+  above `warn` it is not shown.
+- zerolog's level numbers work in `LOG_LEVEL` too: `-1` (`trace`) to `5` (`panic`). `6` or higher silences all
+  logs, and below `-1` acts as `trace`. Other values, including numbers outside `-128` to `127`, mean `info`.
 
 ### Kafka
 
@@ -197,7 +203,13 @@ All configuration is read from environment variables at startup. Boolean variabl
 | `KAFKA_SSL_CA_LOCATION` | | Path to the CA certificate used to verify the brokers |
 | `KAFKA_SSL_KEY_PASSWORD` | | Password of an encrypted client key |
 | `KAFKA_SSL_INSECURE_SKIP_TLS` | `false` | Disables broker certificate verification. Not for production |
-| `KAFKA_LOG_LEVEL` | `6` | Log level of the Kafka client (librdkafka), `0` (emergency) to `7` (debug). Its lines have the field `component` set to `librdkafka` and are logged at `error` for levels `0` to `3`, `warn` for `4`, `info` for `5` and `6`, and `debug` for `7`, so they appear only with `LOG_LEVEL` `debug` or `trace`. librdkafka writes debug lines only for the debug contexts set in its `debug` property, which the connector does not set |
+| `KAFKA_LOG_LEVEL` | `6` | Log level of the Kafka client (librdkafka), `0` (emergency) to `7` (debug); see below |
+
+The Kafka client's log lines have the field `component` set to `librdkafka`. They are logged at:
+
+- `error` for levels `0` to `3`, `warn` for `4`, and `info` for `5` and `6`;
+- `debug` for `7`, so they appear only with `LOG_LEVEL` `debug` or `trace`. librdkafka writes debug lines only for
+  the debug contexts set in its `debug` property, which the connector does not set.
 
 What each auth type sets up:
 
@@ -267,11 +279,16 @@ Connections to Redis are not encrypted; there is no TLS setting yet.
 ## Database users
 
 Give the connector its own user with only the privileges below. It never needs to write, and except
-where noted it never needs to read rows. Keep in mind that the process lists it reads
-(`SHOW PROCESSLIST`, `pg_stat_activity`, `system.processes`), the InnoDB status with the latest deadlock
-(`SHOW ENGINE INNODB STATUS`) and ClickHouse's `system.mutations` contain the SQL text of other sessions,
-which can include literal values from your data. Without the privileges that show other sessions, the
-metrics endpoints show only the connector's own sessions, or hide the SQL text of the others.
+where noted it never needs to read rows.
+
+Some of what it reads contains the SQL text of other sessions, which can include literal values from your data:
+
+- the process lists (`SHOW PROCESSLIST`, `pg_stat_activity`, `system.processes`),
+- the InnoDB status with the latest deadlock (`SHOW ENGINE INNODB STATUS`),
+- ClickHouse's `system.mutations`.
+
+Without the privileges that show other sessions, the metrics endpoints show only the connector's own sessions, or
+hide the SQL text of the others.
 
 ### PostgreSQL user
 
@@ -281,13 +298,14 @@ GRANT pg_read_all_stats, pg_read_all_settings TO mcp_connector;
 GRANT CONNECT ON DATABASE app TO mcp_connector;
 ```
 
-`pg_read_all_stats` shows all sessions and their query text in `pg_stat_activity`, and the replication
-and statistics views; `pg_read_all_settings` shows settings such as `data_directory`. `pg_monitor`
-contains both and works too, but also grants `pg_stat_scan_tables`, which the connector does not need.
-Columns are read from the system catalogs, so the user needs no privileges on your tables; this needs
-PostgreSQL 12 or later, and on older versions the columns of a table cannot be read. Grant
-`CONNECT` on every database you want to reach through `:database` (`PUBLIC` has it unless you revoked
-it).
+- `pg_read_all_stats` shows all sessions and their query text in `pg_stat_activity`, and the replication and
+  statistics views.
+- `pg_read_all_settings` shows settings such as `data_directory`.
+- `pg_monitor` contains both and works too, but also grants `pg_stat_scan_tables`, which the connector does not
+  need.
+- Columns are read from the system catalogs, so the user needs no privileges on your tables. This needs
+  PostgreSQL 12 or later; on older versions, the columns of a table cannot be read.
+- Grant `CONNECT` on every database you want to reach through `:database` (`PUBLIC` has it unless you revoked it).
 
 ### MySQL user
 
@@ -328,7 +346,7 @@ text of past queries of all users.
 
 ### Redis and Kafka permissions
 
-Redis: the connector runs `PING`, `SELECT`, `SCAN`, `TYPE`, `TTL`, `LLEN`, `SCARD`, `ZCARD`, `HLEN`,
+**Redis**: the connector runs `PING`, `SELECT`, `SCAN`, `TYPE`, `TTL`, `LLEN`, `SCARD`, `ZCARD`, `HLEN`,
 `XLEN`, `MEMORY USAGE`, `OBJECT ENCODING`, `INFO` and, with `REDIS_ENABLE_SENSITIVE_TOOLS=true`, `MGET`.
 On Redis 6 or later, give it its own ACL user with only these commands, plus `+mget` for reading
 values, and set `REDIS_USERNAME` and `REDIS_PASSWORD`:
@@ -343,7 +361,7 @@ The connector also tries `CONFIG GET databases` to list all databases, and lists
 databases that hold keys when `CONFIG` is not allowed; Redis records each denied `CONFIG GET` in
 `ACL LOG`. Do not allow `+config|get` for this: it returns every setting, including passwords.
 
-Kafka: the connector reads cluster metadata, lists and describes consumer groups, lists offsets, and
+**Kafka**: the connector reads cluster metadata, lists and describes consumer groups, lists offsets, and
 fetches the committed offsets of the group passed to the lag endpoint. It does not produce, consume
 or commit, and it asks brokers not to create topics that it looks up. With ACLs, the principal needs
 only `Describe` on the topics and consumer groups, without `Read`, `Write` or `Create`:
@@ -354,10 +372,13 @@ kafka-acls.sh --bootstrap-server <broker> --command-config <admin.properties> \
   --operation Describe --topic '*' --group '*'
 ```
 
-The topic and group lists leave out the ones the principal cannot describe. A topic it cannot
-describe is reported as not found (`404`). For a group it cannot describe, `/kafka/consumers/:group`
-returns `500` with the authorization error, and `/kafka/consumers/:group/lag` returns `500` with
-`Local: Timed out` after 10 seconds, as it does for a group that does not exist.
+With `Describe` on only some topics and groups:
+
+- the topic and group lists leave out the ones the principal cannot describe;
+- a topic it cannot describe is reported as not found (`404`);
+- for a group it cannot describe, `/kafka/consumers/:group` returns `500` with the authorization error, and
+  `/kafka/consumers/:group/lag` returns `500` with `Local: Timed out` after 10 seconds, as it does for a group
+  that does not exist.
 
 ## Kubernetes example
 
