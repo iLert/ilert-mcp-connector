@@ -266,9 +266,9 @@ Connections to Redis are not encrypted; there is no TLS setting yet.
 
 Give the connector its own user with only the privileges below. It never needs to write, and except
 where noted it never needs to read rows. Keep in mind that the process lists it reads
-(`SHOW PROCESSLIST`, `pg_stat_activity`, `system.processes`) and the InnoDB status
-(`SHOW ENGINE INNODB STATUS`) contain the SQL text of other sessions, which can include literal values
-from your data. Without the privileges that show other sessions, the
+(`SHOW PROCESSLIST`, `pg_stat_activity`, `system.processes`), the InnoDB status with the latest deadlock
+(`SHOW ENGINE INNODB STATUS`) and ClickHouse's `system.mutations` contain the SQL text of other sessions,
+which can include literal values from your data. Without the privileges that show other sessions, the
 metrics endpoints show only the connector's own sessions, or hide the SQL text of the others.
 
 ### PostgreSQL user
@@ -295,11 +295,13 @@ CREATE USER 'mcp_connector'@'%' IDENTIFIED BY 'change-me';
 GRANT PROCESS, REPLICATION CLIENT, SHOW DATABASES ON *.* TO 'mcp_connector'@'%';
 -- Table names, without access to rows.
 GRANT SHOW VIEW ON `app`.* TO 'mcp_connector'@'%';
--- Optional: column definitions. MySQL requires SELECT for DESCRIBE, which also allows reading rows.
--- GRANT SELECT ON `app`.* TO 'mcp_connector'@'%';
+-- Optional: the columns of a table, without access to its rows. DESCRIBE needs a privilege on the
+-- table itself.
+-- GRANT REFERENCES ON `app`.`orders` TO 'mcp_connector'@'%';
 ```
 
-Without `SELECT`, `GET /mysql/databases/:database/tables/:table` returns an error for that database.
+`GET /mysql/databases/:database/tables/:table` returns an error for a table without such a grant. On a
+whole database, only `SELECT` makes `DESCRIBE` work, and it also allows reading rows.
 
 ### ClickHouse user
 
