@@ -123,7 +123,6 @@ func (h *MySQLHandler) GetTables(c *gin.Context) {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 
-	// Identifiers cannot be bound as parameters; the name is validated and quoted (see identifiers.go).
 	query := "SHOW TABLES FROM " + quoteMySQLIdentifier(database) //nolint:gosec // G202: validated, quoted identifier
 	rows, err := h.db.QueryContext(ctx, query)
 	recordMySQLOperation("get_tables", err)
@@ -177,7 +176,6 @@ func (h *MySQLHandler) DescribeTable(c *gin.Context) {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 
-	// Identifiers cannot be bound as parameters; the names are validated and quoted (see identifiers.go).
 	query := "DESCRIBE " + quoteMySQLIdentifier(database) + "." + quoteMySQLIdentifier(table) //nolint:gosec // G202: validated, quoted identifiers
 	rows, err := h.db.QueryContext(ctx, query)
 	recordMySQLOperation("describe_table", err)
@@ -405,8 +403,7 @@ func (h *MySQLHandler) getReplicationStatus(ctx context.Context) *ReplicationSta
 	return nil
 }
 
-// queryFirstRow runs the first of the statements the server accepts and returns its first row by
-// column name. It returns nil if no statement succeeds or the result is empty.
+// queryFirstRow returns the first row, by column name, of the first statement the server accepts, or nil.
 func (h *MySQLHandler) queryFirstRow(ctx context.Context, statements ...string) map[string]interface{} {
 	for _, statement := range statements {
 		rows, err := h.db.QueryContext(ctx, statement)
@@ -471,7 +468,6 @@ func replicaStatusFromRow(row map[string]interface{}) *ReplicationStatus {
 	return nil
 }
 
-// rowString returns the first non-empty value of the given columns as a string.
 func rowString(row map[string]interface{}, keys ...string) *string {
 	for _, key := range keys {
 		switch v := row[key].(type) {
@@ -489,7 +485,6 @@ func rowString(row map[string]interface{}, keys ...string) *string {
 	return nil
 }
 
-// rowInt64 returns the first value of the given columns that is an integer.
 func rowInt64(row map[string]interface{}, keys ...string) *int64 {
 	for _, key := range keys {
 		switch v := row[key].(type) {
@@ -570,7 +565,7 @@ func (h *MySQLHandler) getLockInfo(ctx context.Context, processList []ProcessInf
 		lockInfo.WaitingQueries = waitingQueries
 	}
 
-	// Get InnoDB status (contains lock information). The result has the columns Type, Name and Status.
+	// The columns are Type, Name and Status.
 	var statusType, statusName string
 	var innodbStatus sql.NullString
 	err := h.db.QueryRowContext(ctx, "SHOW ENGINE INNODB STATUS").Scan(&statusType, &statusName, &innodbStatus)
@@ -588,9 +583,7 @@ func (h *MySQLHandler) getLockInfo(ctx context.Context, processList []ProcessInf
 	return nil
 }
 
-// latestDeadlock returns the LATEST DETECTED DEADLOCK section of the InnoDB status, or nil if there is
-// none. InnoDB prints that section only after it has detected a deadlock, and the TRANSACTIONS section
-// right after it.
+// InnoDB prints LATEST DETECTED DEADLOCK only after a deadlock, followed by the TRANSACTIONS section.
 func latestDeadlock(status string) *string {
 	_, section, found := strings.Cut(status, "\nLATEST DETECTED DEADLOCK\n------------------------\n")
 	if !found {

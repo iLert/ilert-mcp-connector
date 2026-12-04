@@ -56,7 +56,6 @@ func AuthMiddleware() gin.HandlerFunc {
 			token = strings.TrimSpace(token)
 		}
 
-		// Constant-time comparison, so response timing does not reveal how much of the token matched.
 		if subtle.ConstantTimeCompare([]byte(token), []byte(authToken)) != 1 {
 			log.Warn().
 				Str("ip", c.ClientIP()).

@@ -53,8 +53,7 @@ var (
 	kafkaTestLogOnce sync.Once
 )
 
-// The admin clients and the lag endpoint's consumer write their librdkafka log lines through the
-// connector's logger. Nothing listens on 127.0.0.1:1, so librdkafka logs the failed connections.
+// Nothing listens on 127.0.0.1:1, so librdkafka logs failed connections through the connector's logger.
 func TestKafkaClientLogsReachTheLogger(t *testing.T) {
 	// Set once and never restored: the log goroutine may still be writing lines of closed clients,
 	// also from an earlier run of this test with -count.

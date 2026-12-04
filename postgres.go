@@ -28,11 +28,8 @@ var errInvalidPostgresDatabase = errors.New("invalid or unreachable database")
 
 const defaultSessionThresholdSecs int64 = 60
 
-// postgresColumnsQuery returns the same values as information_schema.columns (data_type, is_nullable,
-// column_default, character_maximum_length, ordinal_position, is_identity), using the expressions of
-// that view, but reads the system catalogs directly. information_schema.columns only lists columns
-// of tables the user holds a privilege on; the catalogs need none, so the connector's user needs no
-// grant on the tables it describes.
+// The values of information_schema.columns, read from the system catalogs: that view lists only
+// columns of tables the user holds a privilege on, so the connector would need grants on them.
 const postgresColumnsQuery = `SELECT a.attname,
 		CASE WHEN t.typtype = 'd' THEN
 			CASE WHEN bt.typelem <> 0 AND bt.typlen = -1 THEN 'ARRAY'

@@ -1,6 +1,5 @@
-# Builder and runtime use the same Debian release (trixie). The binary is built
-# with cgo (confluent-kafka-go links its bundled librdkafka) and therefore links
-# glibc dynamically, so the runtime glibc must not be older than the builder's.
+# cgo (confluent-kafka-go) links glibc dynamically, so the runtime image must not have an older
+# glibc than the builder: both use Debian trixie.
 FROM golang:1.27.4-trixie@sha256:430985542100b871e108ccc00e8dcc5eef08ca14ee5825e98ebf563d8ffec4ee AS builder
 
 WORKDIR /src
@@ -19,7 +18,6 @@ RUN CGO_ENABLED=1 go build -trimpath \
 
 FROM debian:trixie-slim@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0
 
-# apt-get upgrade installs the security updates published since the base image was built.
 RUN apt-get update \
     && apt-get upgrade -y \
     && apt-get install -y --no-install-recommends ca-certificates \

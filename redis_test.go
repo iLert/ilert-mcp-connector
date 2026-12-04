@@ -152,9 +152,8 @@ func TestKeyspaceDatabases(t *testing.T) {
 	}
 }
 
-// The README's Redis ACL allows only the commands the connector runs. Unless told not to, go-redis
-// sends more on each new connection, such as CLIENT SETINFO and CLIENT MAINT_NOTIFICATIONS, and
-// Redis counts each of them as an error.
+// The README's ACL allows only the commands the connector runs; any other command go-redis sends
+// on a new connection, such as CLIENT SETINFO, counts as an error in Redis.
 func TestRedisClientHandshake(t *testing.T) {
 	listener, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
@@ -220,7 +219,6 @@ func serveFakeRedis(listener net.Listener, commands chan<- []string) {
 	}
 }
 
-// readRESPCommand reads a command as Redis clients send it: an array of bulk strings.
 func readRESPCommand(reader *bufio.Reader) ([]string, error) {
 	n, err := readRESPLength(reader, '*')
 	if err != nil {

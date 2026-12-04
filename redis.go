@@ -39,10 +39,8 @@ func newRedisClient(config RedisConfig, db int) *redis.Client {
 		Username: config.Username,
 		Password: config.Password,
 		DB:       db,
-		// On each new connection, go-redis also sends CLIENT SETINFO, which the
-		// ACL in the README denies, and CLIENT MAINT_NOTIFICATIONS, which
-		// open-source Redis rejects. Redis would count both as errors on every
-		// request.
+		// go-redis would send CLIENT SETINFO, which the README's ACL denies, and CLIENT MAINT_NOTIFICATIONS,
+		// which open-source Redis rejects, on each new connection; Redis counts both as errors.
 		DisableIdentity:          true,
 		MaintNotificationsConfig: &maintnotifications.Config{Mode: maintnotifications.ModeDisabled},
 	})
@@ -389,8 +387,7 @@ func (h *RedisHandler) GetInfo(c *gin.Context) {
 	c.JSON(http.StatusOK, RedisInfoResponse{Info: infoMap})
 }
 
-// parseInfoLine splits an INFO line into its field and value at the first
-// colon only, since values can contain colons, as in listener0's bind=-::*.
+// Split at the first colon only: values can contain colons, as in bind=-::*.
 func parseInfoLine(line string) (key, value string, ok bool) {
 	key, value, found := strings.Cut(line, ":")
 	key = strings.TrimSpace(key)
@@ -439,8 +436,7 @@ func (h *RedisHandler) GetDatabases(c *gin.Context) {
 	c.JSON(http.StatusOK, RedisDatabasesResponse{Databases: databases})
 }
 
-// keyspaceDatabases returns the numbers of the databases listed in the keyspace section of INFO,
-// which only lists databases that hold keys, plus database 0.
+// INFO lists only the databases that hold keys; database 0 is always included.
 func keyspaceDatabases(info string) []int {
 	databases := []int{0}
 	for _, line := range strings.Split(info, "\n") {

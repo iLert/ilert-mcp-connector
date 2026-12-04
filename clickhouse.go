@@ -34,8 +34,7 @@ func clickHouseOptions(config ClickHouseConfig) *clickhouse.Options {
 }
 
 func NewClickHouseHandler(config ClickHouseConfig) *ClickHouseHandler {
-	// Open only validates the options; connections are made on demand, so the handler recovers when
-	// ClickHouse becomes reachable after the connector started.
+	// Open does not connect, so the handler works once ClickHouse becomes reachable.
 	conn, err := clickhouse.Open(clickHouseOptions(config))
 	if err != nil {
 		log.Error().Err(err).Msg("Invalid ClickHouse connection options")
@@ -357,8 +356,7 @@ func (h *ClickHouseHandler) GetMetrics(c *gin.Context) {
 		logSystemTableError("system.asynchronous_metrics", err)
 	}
 
-	// Get system.replicas (replication status). The casts keep the Go types stable across ClickHouse
-	// versions, which have changed the widths of some of these columns.
+	// The casts keep the Go types stable across ClickHouse versions, which changed some column widths.
 	replicasRows, err := h.conn.Query(ctx, `
 		SELECT
 			database, table, toUInt8(is_leader), toUInt8(is_readonly), toUInt8(is_session_expired),
@@ -527,8 +525,7 @@ func logSystemTableError(table string, err error) {
 	log.Warn().Err(err).Str("table", table).Msg("Failed to query ClickHouse system table")
 }
 
-// skippedRows counts the rows of a system table that could not be scanned, so the error is logged
-// once per table instead of once per row.
+// skippedRows counts the rows that could not be scanned, so the error is logged once per table.
 type skippedRows struct {
 	table string
 	count int

@@ -1,11 +1,9 @@
 version: "2"
 
 linters:
-  # errcheck, govet, ineffassign, staticcheck, unused
   default: standard
   enable:
-    # The connector hands database access to an AI agent: keep security and
-    # result-handling checks on top of the standard set.
+    # The connector gives an AI agent database access: security and result-handling checks too.
     - gosec
     - bodyclose
     - clickhouselint
@@ -16,15 +14,12 @@ linters:
   settings:
     gosec:
       excludes:
-        # Unchecked errors are already reported by errcheck (with the
-        # std-error-handling preset below); G104 would duplicate them.
+        # errcheck reports unchecked errors already.
         - G104
   exclusions:
     warn-unused: true
     presets:
-      # Ignores unchecked errors from Close/Flush/print-style calls. Here these
-      # are deferred Close() calls on read-only result sets and clients; there
-      # is nothing to recover, and iteration errors are checked via rows.Err().
+      # Deferred Close() on read-only results and clients; iteration errors are checked with rows.Err().
       - std-error-handling
     rules:
       # Test fixtures contain fake credentials (G101).

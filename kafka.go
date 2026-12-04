@@ -110,8 +110,7 @@ func buildKafkaConfigMap(config KafkaConfig, timeoutMs int) kafka.ConfigMap {
 	}
 	configMap["log_level"] = logLevel
 
-	// librdkafka's own log lines go through zerolog, in the format LOG_FORMAT
-	// sets, instead of to stderr as plain text.
+	// librdkafka's log lines go through zerolog instead of to stderr as plain text.
 	initKafkaLogging()
 	configMap["go.logs.channel.enable"] = true
 	configMap["go.logs.channel"] = kafkaLogChan
@@ -124,8 +123,6 @@ var (
 	kafkaLoggingOnce sync.Once
 )
 
-// initKafkaLogging starts writing the librdkafka log lines that every client
-// built from buildKafkaConfigMap sends to kafkaLogChan.
 func initKafkaLogging() {
 	kafkaLoggingOnce.Do(func() {
 		go func() {
@@ -141,9 +138,7 @@ func initKafkaLogging() {
 	})
 }
 
-// kafkaLogLevel maps a librdkafka (syslog) level to a zerolog level. Even
-// librdkafka's most severe levels map to error, so that a log line never ends
-// the connector.
+// Even librdkafka's most severe levels map to error, so that a log line never ends the connector.
 func kafkaLogLevel(level int) zerolog.Level {
 	switch {
 	case level <= 3:
@@ -448,9 +443,7 @@ type topicPartitionKey struct {
 	partition int32
 }
 
-// buildConsumerLag returns the lag of each partition the group has committed an offset for, sorted by
-// topic and partition. High watermarks are matched by topic name and partition: kafka.TopicPartition
-// holds the topic as a pointer, so a TopicPartition from the request does not find the one in the result.
+// High watermarks are matched by topic name: kafka.TopicPartition holds the topic as a pointer.
 func buildConsumerLag(committed []kafka.TopicPartition, highWaterMarks map[kafka.TopicPartition]kafka.ListOffsetsResultInfo) []ConsumerLagInfo {
 	watermarks := make(map[topicPartitionKey]kafka.Offset, len(highWaterMarks))
 	for tp, info := range highWaterMarks {
