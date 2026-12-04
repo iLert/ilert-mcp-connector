@@ -20,19 +20,23 @@ type ClickHouseHandler struct {
 	conn   driver.Conn
 }
 
-func NewClickHouseHandler(config ClickHouseConfig) *ClickHouseHandler {
-	options := &clickhouse.Options{
+func clickHouseOptions(config ClickHouseConfig) *clickhouse.Options {
+	return &clickhouse.Options{
 		Addr: []string{fmt.Sprintf("%s:%s", config.Host, config.Port)},
 		Auth: clickhouse.Auth{
 			Username: config.User,
 			Password: config.Password,
 			Database: config.Database,
 		},
+		// The driver dials without the request's context and waits 30 seconds by default.
+		DialTimeout: 5 * time.Second,
 	}
+}
 
+func NewClickHouseHandler(config ClickHouseConfig) *ClickHouseHandler {
 	// Open only validates the options; connections are made on demand, so the handler recovers when
 	// ClickHouse becomes reachable after the connector started.
-	conn, err := clickhouse.Open(options)
+	conn, err := clickhouse.Open(clickHouseOptions(config))
 	if err != nil {
 		log.Error().Err(err).Msg("Invalid ClickHouse connection options")
 		return &ClickHouseHandler{
@@ -48,16 +52,7 @@ func NewClickHouseHandler(config ClickHouseConfig) *ClickHouseHandler {
 }
 
 func checkClickHouseConnection(config ClickHouseConfig) error {
-	options := &clickhouse.Options{
-		Addr: []string{fmt.Sprintf("%s:%s", config.Host, config.Port)},
-		Auth: clickhouse.Auth{
-			Username: config.User,
-			Password: config.Password,
-			Database: config.Database,
-		},
-	}
-
-	conn, err := clickhouse.Open(options)
+	conn, err := clickhouse.Open(clickHouseOptions(config))
 	if err != nil {
 		return err
 	}
@@ -276,6 +271,15 @@ func (h *ClickHouseHandler) GetMetrics(c *gin.Context) {
 
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
+
+	// A system table that fails below is only logged, as the user may lack the grant for it. The ping
+	// tells an unreachable ClickHouse apart, instead of answering 200 with no metrics.
+	if err := h.conn.Ping(ctx); err != nil {
+		recordClickHouseOperation("get_metrics", err)
+		log.Error().Err(err).Msg("Failed to reach ClickHouse")
+		c.JSON(http.StatusInternalServerError, ErrorResponse{Error: err.Error()})
+		return
+	}
 
 	metrics := ClickHouseMetrics{}
 
