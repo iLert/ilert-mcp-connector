@@ -50,7 +50,7 @@ func buildKafkaConfigMap(config KafkaConfig, timeoutMs int) kafka.ConfigMap {
 	if authType == "" || strings.ToUpper(authType) == "NONE" {
 		if hasAuth {
 			authType = "PLAIN"
-			log.Info().Msg("Kafka username/password provided but KAFKA_AUTH_TYPE not set, defaulting to 'PLAIN'")
+			log.Info().Msg("Kafka username/password provided and KAFKA_AUTH_TYPE is unset or none: using PLAIN")
 		}
 	}
 
