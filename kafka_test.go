@@ -5,12 +5,40 @@ import (
 	"testing"
 
 	"github.com/confluentinc/confluent-kafka-go/v2/kafka"
+	"github.com/rs/zerolog"
 )
 
 func TestBuildKafkaConfigMapDisablesTopicAutoCreation(t *testing.T) {
 	configMap := buildKafkaConfigMap(KafkaConfig{Brokers: []string{"localhost:9092"}, ClientID: "test"}, 1000)
 	if got, ok := configMap["allow.auto.create.topics"]; !ok || got != false {
 		t.Fatalf("allow.auto.create.topics = %v (set: %v), want false", got, ok)
+	}
+}
+
+func TestBuildKafkaConfigMapForwardsLogs(t *testing.T) {
+	configMap := buildKafkaConfigMap(KafkaConfig{Brokers: []string{"localhost:9092"}, ClientID: "test"}, 1000)
+	if got := configMap["go.logs.channel.enable"]; got != true {
+		t.Errorf("go.logs.channel.enable = %v, want true", got)
+	}
+	if got, ok := configMap["go.logs.channel"].(chan kafka.LogEvent); !ok || got != kafkaLogChan {
+		t.Errorf("go.logs.channel = %v, want kafkaLogChan", configMap["go.logs.channel"])
+	}
+}
+
+func TestKafkaLogLevel(t *testing.T) {
+	want := map[int]zerolog.Level{
+		0: zerolog.ErrorLevel, // emergency: logged, but never ends the connector
+		2: zerolog.ErrorLevel,
+		3: zerolog.ErrorLevel,
+		4: zerolog.WarnLevel,
+		5: zerolog.InfoLevel,
+		6: zerolog.InfoLevel,
+		7: zerolog.DebugLevel,
+	}
+	for level, w := range want {
+		if got := kafkaLogLevel(level); got != w {
+			t.Errorf("kafkaLogLevel(%d) = %v, want %v", level, got, w)
+		}
 	}
 }
 

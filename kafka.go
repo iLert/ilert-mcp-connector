@@ -7,6 +7,7 @@ import (
 	"os"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/confluentinc/confluent-kafka-go/v2/kafka"
@@ -109,49 +110,54 @@ func buildKafkaConfigMap(config KafkaConfig, timeoutMs int) kafka.ConfigMap {
 	}
 	configMap["log_level"] = logLevel
 
+	// librdkafka's own log lines go through zerolog, in the format LOG_FORMAT
+	// sets, instead of to stderr as plain text.
+	initKafkaLogging()
+	configMap["go.logs.channel.enable"] = true
+	configMap["go.logs.channel"] = kafkaLogChan
+
 	return configMap
 }
 
-var kafkaLogChan chan kafka.LogEvent
-var kafkaLoggingInitialized bool
+var (
+	kafkaLogChan     = make(chan kafka.LogEvent, 100)
+	kafkaLoggingOnce sync.Once
+)
 
+// initKafkaLogging starts writing the librdkafka log lines that every client
+// built from buildKafkaConfigMap sends to kafkaLogChan.
 func initKafkaLogging() {
-	if kafkaLoggingInitialized {
-		return
-	}
-	kafkaLoggingInitialized = true
-
-	kafkaLogChan = make(chan kafka.LogEvent, 100)
-	go func() {
-		for event := range kafkaLogChan {
-			var logEvent *zerolog.Event
-			switch event.Level {
-			case 0, 1, 2:
-				logEvent = log.Fatal()
-			case 3:
-				logEvent = log.Error()
-			case 4:
-				logEvent = log.Warn()
-			case 5, 6:
-				logEvent = log.Info()
-			case 7:
-				logEvent = log.Debug()
-			default:
-				logEvent = log.Info()
+	kafkaLoggingOnce.Do(func() {
+		go func() {
+			for event := range kafkaLogChan {
+				log.WithLevel(kafkaLogLevel(event.Level)).
+					Str("name", event.Name).
+					Str("tag", event.Tag).
+					Int("kafka_log_level", event.Level).
+					Str("component", "librdkafka").
+					Msg(event.Message)
 			}
+		}()
+	})
+}
 
-			logEvent.
-				Str("name", event.Name).
-				Str("tag", event.Tag).
-				Int("level", event.Level).
-				Str("component", "librdkafka").
-				Msg(event.Message)
-		}
-	}()
+// kafkaLogLevel maps a librdkafka (syslog) level to a zerolog level. Even
+// librdkafka's most severe levels map to error, so that a log line never ends
+// the connector.
+func kafkaLogLevel(level int) zerolog.Level {
+	switch {
+	case level <= 3:
+		return zerolog.ErrorLevel
+	case level == 4:
+		return zerolog.WarnLevel
+	case level == 7:
+		return zerolog.DebugLevel
+	default:
+		return zerolog.InfoLevel
+	}
 }
 
 func NewKafkaHandler(config KafkaConfig) *KafkaHandler {
-	initKafkaLogging()
 	configMap := buildKafkaConfigMap(config, 10000)
 
 	adminClient, err := kafka.NewAdminClient(&configMap)
@@ -170,7 +176,6 @@ func NewKafkaHandler(config KafkaConfig) *KafkaHandler {
 }
 
 func checkKafkaConnection(config KafkaConfig) error {
-	initKafkaLogging()
 	configMap := buildKafkaConfigMap(config, 5000)
 
 	adminClient, err := kafka.NewAdminClient(&configMap)

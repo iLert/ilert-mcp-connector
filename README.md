@@ -195,7 +195,7 @@ All configuration is read from environment variables at startup. Boolean variabl
 | `KAFKA_SSL_CA_LOCATION` | | Path to the CA certificate used to verify the brokers |
 | `KAFKA_SSL_KEY_PASSWORD` | | Password of an encrypted client key |
 | `KAFKA_SSL_INSECURE_SKIP_TLS` | `false` | Disables broker certificate verification. Not for production |
-| `KAFKA_LOG_LEVEL` | `6` | librdkafka log level, `0` (emergency) to `7` (debug) |
+| `KAFKA_LOG_LEVEL` | `6` | Log level of the Kafka client (librdkafka), `0` (emergency) to `7` (debug). Its lines have the field `component` set to `librdkafka` and are logged at `error` for levels `0` to `3`, `warn` for `4`, `info` for `5` and `6`, and `debug` for `7` |
 
 What each auth type sets up:
 
