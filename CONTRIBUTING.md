@@ -70,7 +70,9 @@ A maintainer reviews every pull request. CI must pass before it is merged.
 
 ## Releases
 
-Maintainers release by pushing a `vX.Y.Z` tag on `master`. The release workflow runs CI, publishes the image `ghcr.io/ilert/ilert-mcp-connector` with provenance and an SBOM, and creates the GitHub release with notes generated from the merged pull requests.
+Maintainers release by pushing a `vX.Y.Z` tag on `master`. The release workflow runs CI, publishes the image `ghcr.io/ilert/ilert-mcp-connector` with provenance and an SBOM, and creates the GitHub release with notes generated from the merged pull requests. Releases publish one at a time. `latest`, the `MAJOR.MINOR` tag and GitHub's latest release are decided right before publishing, from the tags that exist then, and move only to a higher release.
+
+If only creating the GitHub release failed, use **Re-run failed jobs**: the image is not built again. A re-run of the publish job stops at its check when the version is already in GHCR, for example after the job failed once the image was pushed. Then add any missing image tag with `docker buildx imagetools create --tag ghcr.io/ilert/ilert-mcp-connector:<missing tag> ghcr.io/ilert/ilert-mcp-connector:<version>`, where `<version>` is the tag without the `v`, and create the GitHub release with `gh release create <tag> --verify-tag --generate-notes --title <tag>`, adding `--latest=false` unless it is the highest release and `--prerelease` for a pre-release.
 
 ## License
 
