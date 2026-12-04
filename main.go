@@ -131,7 +131,8 @@ func main() {
 	log.Info().Msg("Shutting down server...")
 
 	// Stop accepting requests and let running ones finish before the clients they use are closed.
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	// Consumer lag can take 20 s; Kubernetes sends SIGKILL 30 s after SIGTERM by default.
+	ctx, cancel := context.WithTimeout(context.Background(), 25*time.Second)
 	shutdownErr := srv.Shutdown(ctx)
 	cancel()
 	if shutdownErr != nil {
