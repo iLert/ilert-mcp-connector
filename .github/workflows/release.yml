@@ -77,7 +77,7 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-          # all tags, to find the newest release
+          # all tags, to find the highest release
           fetch-depth: 0
 
       - name: Check tag and decide on latest
@@ -148,7 +148,7 @@ jobs:
           VERSION: ${{ steps.tag.outputs.version }}
         run: |
           if output="$(docker buildx imagetools inspect "$IMAGE:$VERSION" 2>&1)"; then
-            echo "::error::$IMAGE:$VERSION exists already. Release a new version instead."
+            echo "::error::$IMAGE:$VERSION exists already. If its release failed after the image was pushed, finish it as described under Releases in CONTRIBUTING.md; otherwise release a new version."
             exit 1
           fi
           if ! grep -q ': not found$' <<< "$output"; then
