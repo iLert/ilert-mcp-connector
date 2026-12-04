@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net/http"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/gin-gonic/gin"
@@ -576,11 +577,7 @@ func (h *MySQLHandler) getLockInfo(ctx context.Context, processList []ProcessInf
 	if err == nil && innodbStatus.Valid {
 		status := innodbStatus.String
 		lockInfo.InnoDBStatus = &status
-
-		// Extract deadlock information if present
-		if contains(status, "DEADLOCK") || contains(status, "deadlock") {
-			lockInfo.Deadlocks = &status
-		}
+		lockInfo.Deadlocks = latestDeadlock(status)
 	}
 
 	// Only return if we have meaningful data
@@ -591,17 +588,15 @@ func (h *MySQLHandler) getLockInfo(ctx context.Context, processList []ProcessInf
 	return nil
 }
 
-func contains(s, substr string) bool {
-	if len(substr) == 0 {
-		return true
+// latestDeadlock returns the LATEST DETECTED DEADLOCK section of the InnoDB status, or nil if there is
+// none. InnoDB prints that section only after it has detected a deadlock, and the TRANSACTIONS section
+// right after it.
+func latestDeadlock(status string) *string {
+	_, section, found := strings.Cut(status, "\nLATEST DETECTED DEADLOCK\n------------------------\n")
+	if !found {
+		return nil
 	}
-	if len(s) < len(substr) {
-		return false
-	}
-	for i := 0; i <= len(s)-len(substr); i++ {
-		if s[i:i+len(substr)] == substr {
-			return true
-		}
-	}
-	return false
+	section, _, _ = strings.Cut(section, "\n------------\nTRANSACTIONS\n------------\n")
+	section = strings.TrimSpace(section)
+	return &section
 }
