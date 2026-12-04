@@ -118,7 +118,7 @@ curl -H "Authorization: Bearer $AUTH_TOKEN" http://localhost:8383/postgres/datab
 
 `/ready` connects to every enabled system and reports `ok` or the error for each one.
 
-To connect the connector to an AI agent, follow [ilert's documentation](https://docs.ilert.com/ai-and-agents/mcp/ilert-mcp-connector); it also says which systems ilert's agents support.
+[ilert's documentation](https://docs.ilert.com/ai-and-agents/mcp/ilert-mcp-connector) covers deploying the connector and links to the page of each system that ilert's agents support, which shows how to connect the connector to an agent. ilert's agents cannot use PostgreSQL yet.
 
 ## Security and network access
 
@@ -178,9 +178,9 @@ All configuration is read from environment variables at startup. Boolean variabl
 | --- | --- | --- |
 | `PORT` | `8383` | HTTP port, on all interfaces |
 | `AUTH_TOKEN` | generated | Token for the protected endpoints. Set it in production: if unset, a random token is generated and logged at `warn` level at startup, so with a `LOG_LEVEL` above `warn` it is not shown |
-| `LOG_LEVEL` | `info` | `trace`, `debug`, `info`, `warn`, `error`, `fatal`, `panic` or `disabled` (case-insensitive). zerolog's level numbers `-1` (`trace`) to `7` work too; `6` and `7` silence all logs. Other values mean `info` |
+| `LOG_LEVEL` | `info` | `trace`, `debug`, `info`, `warn`, `error`, `fatal`, `panic` or `disabled` (case-insensitive). zerolog's level numbers work too: `-1` (`trace`) to `5` (`panic`); `6` or higher silences all logs, and below `-1` acts as `trace`. Other values, including numbers outside `-128` to `127`, mean `info` |
 | `LOG_FORMAT` | console | `json` writes JSON lines to stdout; anything else writes human-readable logs to stderr. This includes the Kafka client's own log lines |
-| `GIN_MODE` | `release` | Mode of the Gin HTTP framework: `debug`, `release` or `test`. `debug` adds Gin's debug output; other values stop the connector at startup |
+| `GIN_MODE` | `release` | Mode of the Gin HTTP framework: `debug`, `release` or `test`, in lower case. `debug` adds Gin's debug output; other values stop the connector at startup |
 
 ### Kafka
 
@@ -197,7 +197,7 @@ All configuration is read from environment variables at startup. Boolean variabl
 | `KAFKA_SSL_CA_LOCATION` | | Path to the CA certificate used to verify the brokers |
 | `KAFKA_SSL_KEY_PASSWORD` | | Password of an encrypted client key |
 | `KAFKA_SSL_INSECURE_SKIP_TLS` | `false` | Disables broker certificate verification. Not for production |
-| `KAFKA_LOG_LEVEL` | `6` | Log level of the Kafka client (librdkafka), `0` (emergency) to `7` (debug). Its lines have the field `component` set to `librdkafka` and are logged at `error` for levels `0` to `3`, `warn` for `4`, `info` for `5` and `6`, and `debug` for `7` |
+| `KAFKA_LOG_LEVEL` | `6` | Log level of the Kafka client (librdkafka), `0` (emergency) to `7` (debug). Its lines have the field `component` set to `librdkafka` and are logged at `error` for levels `0` to `3`, `warn` for `4`, `info` for `5` and `6`, and `debug` for `7`, so they appear only with `LOG_LEVEL` `debug` or `trace`. librdkafka writes debug lines only for the debug contexts set in its `debug` property, which the connector does not set |
 
 What each auth type sets up:
 
@@ -349,11 +349,15 @@ or commit, and it asks brokers not to create topics that it looks up. With ACLs,
 only `Describe` on the topics and consumer groups, without `Read`, `Write` or `Create`:
 
 ```sh
-kafka-acls.sh --bootstrap-server <broker> --add --allow-principal User:mcp_connector \
+kafka-acls.sh --bootstrap-server <broker> --command-config <admin.properties> \
+  --add --allow-principal User:mcp_connector \
   --operation Describe --topic '*' --group '*'
 ```
 
-The topic and group lists leave out the ones the principal cannot describe.
+The topic and group lists leave out the ones the principal cannot describe. A topic it cannot
+describe is reported as not found (`404`). For a group it cannot describe, `/kafka/consumers/:group`
+returns `500` with the authorization error, and `/kafka/consumers/:group/lag` returns `500` with
+`Local: Timed out` after 10 seconds, as it does for a group that does not exist.
 
 ## Kubernetes example
 
@@ -453,8 +457,8 @@ repository; see [Releases](https://github.com/iLert/ilert-mcp-connector/releases
 each. Each release publishes `ghcr.io/ilert/ilert-mcp-connector` with these tags:
 
 - `MAJOR.MINOR.PATCH`, for example `0.1.0` (note: no `v`),
-- `MAJOR.MINOR`, which moves to the newest patch release of that minor version,
-- `latest`, which moves to the newest release (pre-releases excluded).
+- `MAJOR.MINOR`, which moves to the highest patch release of that minor version,
+- `latest`, which moves to the highest release (pre-releases excluded).
 
 Pin `MAJOR.MINOR.PATCH`, or a digest (`ghcr.io/ilert/ilert-mcp-connector@sha256:...`), in production.
 Images are only built by the release workflow, after the tests pass, and carry a build provenance
