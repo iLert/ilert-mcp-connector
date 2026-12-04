@@ -2,11 +2,15 @@ package main
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
+	"errors"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
 	"reflect"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -24,6 +28,12 @@ type recordedQuery struct {
 type fakeClickHouseConn struct {
 	driver.Conn
 	queries []recordedQuery
+	rowErr  error // returned by the Scan of every QueryRow, if set
+	pingErr error // returned by Ping, if set
+}
+
+func (f *fakeClickHouseConn) Ping(context.Context) error {
+	return f.pingErr
 }
 
 func (f *fakeClickHouseConn) Query(_ context.Context, query string, args ...any) (driver.Rows, error) {
@@ -33,6 +43,9 @@ func (f *fakeClickHouseConn) Query(_ context.Context, query string, args ...any)
 
 func (f *fakeClickHouseConn) QueryRow(_ context.Context, query string, args ...any) driver.Row {
 	f.queries = append(f.queries, recordedQuery{query: query, args: args})
+	if f.rowErr != nil {
+		return errRow{err: f.rowErr}
+	}
 	return emptyRow{}
 }
 
@@ -64,6 +77,19 @@ func (emptyRow) Err() error {
 	return nil
 }
 
+type errRow struct {
+	driver.Row
+	err error
+}
+
+func (r errRow) Scan(...any) error {
+	return r.err
+}
+
+func (r errRow) Err() error {
+	return r.err
+}
+
 // Names ClickHouse accepts as quoted identifiers, plus SQL-looking ones that must stay plain values.
 var clickHouseTestNames = []string{
 	"events",
@@ -87,6 +113,7 @@ func newClickHouseTestRouter(conn *fakeClickHouseConn) *gin.Engine {
 	router := gin.New()
 	router.GET("/clickhouse/databases/:database/tables", handler.GetTables)
 	router.GET("/clickhouse/databases/:database/tables/:table", handler.DescribeTable)
+	router.GET("/clickhouse/metrics", handler.GetMetrics)
 	return router
 }
 
@@ -174,6 +201,79 @@ func TestClickHouseDescribeTableBindsNames(t *testing.T) {
 				t.Errorf("response = %q.%q, want %q.%q", body.Database, body.Table, database, table)
 			}
 		})
+	}
+}
+
+func TestClickHouseDescribeTableNotFound(t *testing.T) {
+	conn := &fakeClickHouseConn{rowErr: sql.ErrNoRows}
+	router := newClickHouseTestRouter(conn)
+
+	w := httptest.NewRecorder()
+	router.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/clickhouse/databases/app/tables/missing", nil))
+
+	if w.Code != http.StatusNotFound {
+		t.Fatalf("status = %d, want %d: %s", w.Code, http.StatusNotFound, w.Body.String())
+	}
+	var body ErrorResponse
+	if err := json.Unmarshal(w.Body.Bytes(), &body); err != nil {
+		t.Fatalf("decode body: %v", err)
+	}
+	if body.Error != "table not found" {
+		t.Errorf("error = %q, want %q", body.Error, "table not found")
+	}
+}
+
+func TestClickHouseGetMetrics(t *testing.T) {
+	t.Run("reachable", func(t *testing.T) {
+		conn := &fakeClickHouseConn{}
+		serveClickHouse(t, newClickHouseTestRouter(conn), "/clickhouse/metrics")
+		if len(conn.queries) == 0 {
+			t.Error("no system table was queried")
+		}
+	})
+
+	t.Run("unreachable", func(t *testing.T) {
+		conn := &fakeClickHouseConn{pingErr: errors.New("dial tcp 127.0.0.1:9000: connect: connection refused")}
+		w := httptest.NewRecorder()
+		newClickHouseTestRouter(conn).ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/clickhouse/metrics", nil))
+
+		if w.Code != http.StatusInternalServerError {
+			t.Fatalf("status = %d, want %d: %s", w.Code, http.StatusInternalServerError, w.Body.String())
+		}
+		if !strings.Contains(w.Body.String(), "connection refused") {
+			t.Errorf("body = %s, want the driver's error", w.Body.String())
+		}
+		if len(conn.queries) != 0 {
+			t.Errorf("%d queries after a failed ping, want none", len(conn.queries))
+		}
+	})
+}
+
+// With the real driver: nothing listens on the port, so the ping fails and the handler answers 500.
+func TestClickHouseGetMetricsWithoutServer(t *testing.T) {
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	port := listener.Addr().(*net.TCPAddr).Port
+	if err := listener.Close(); err != nil {
+		t.Fatalf("close listener: %v", err)
+	}
+
+	handler := NewClickHouseHandler(ClickHouseConfig{Host: "127.0.0.1", Port: strconv.Itoa(port), User: "default"})
+	if handler.conn == nil {
+		t.Fatal("NewClickHouseHandler() has no connection")
+	}
+	t.Cleanup(func() { _ = handler.conn.Close() })
+
+	gin.SetMode(gin.TestMode)
+	router := gin.New()
+	router.GET("/clickhouse/metrics", handler.GetMetrics)
+	w := httptest.NewRecorder()
+	router.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/clickhouse/metrics", nil))
+
+	if w.Code != http.StatusInternalServerError {
+		t.Fatalf("status = %d, want %d: %s", w.Code, http.StatusInternalServerError, w.Body.String())
 	}
 }
 

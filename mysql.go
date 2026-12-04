@@ -5,6 +5,8 @@ import (
 	"database/sql"
 	"fmt"
 	"net/http"
+	"strconv"
+	"strings"
 	"time"
 
 	"github.com/gin-gonic/gin"
@@ -121,7 +123,7 @@ func (h *MySQLHandler) GetTables(c *gin.Context) {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 
-	query := "SHOW TABLES FROM " + quoteMySQLIdentifier(database)
+	query := "SHOW TABLES FROM " + quoteMySQLIdentifier(database) //nolint:gosec // G202: validated, quoted identifier
 	rows, err := h.db.QueryContext(ctx, query)
 	recordMySQLOperation("get_tables", err)
 	updateMySQLConnectionMetrics(h.db)
@@ -174,7 +176,7 @@ func (h *MySQLHandler) DescribeTable(c *gin.Context) {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 
-	query := "DESCRIBE " + quoteMySQLIdentifier(database) + "." + quoteMySQLIdentifier(table)
+	query := "DESCRIBE " + quoteMySQLIdentifier(database) + "." + quoteMySQLIdentifier(table) //nolint:gosec // G202: validated, quoted identifiers
 	rows, err := h.db.QueryContext(ctx, query)
 	recordMySQLOperation("describe_table", err)
 	updateMySQLConnectionMetrics(h.db)
@@ -278,6 +280,9 @@ func (h *MySQLHandler) GetMetrics(c *gin.Context) {
 				innodbStats[variable] = value
 			}
 		}
+		if err := innodbRows.Err(); err != nil {
+			log.Error().Err(err).Msg("Error iterating MySQL InnoDB status rows")
+		}
 		metrics.InnoDB = innodbStats
 	}
 
@@ -292,6 +297,9 @@ func (h *MySQLHandler) GetMetrics(c *gin.Context) {
 				globalStats[variable] = value
 			}
 		}
+		if err := globalRows.Err(); err != nil {
+			log.Error().Err(err).Msg("Error iterating MySQL global status rows")
+		}
 		metrics.Global = globalStats
 	}
 
@@ -305,6 +313,9 @@ func (h *MySQLHandler) GetMetrics(c *gin.Context) {
 			if err := variableRows.Scan(&variable, &value); err == nil {
 				variables[variable] = value
 			}
+		}
+		if err := variableRows.Err(); err != nil {
+			log.Error().Err(err).Msg("Error iterating MySQL global variables rows")
 		}
 		metrics.Variables = variables
 	}
@@ -340,6 +351,9 @@ func (h *MySQLHandler) GetMetrics(c *gin.Context) {
 				processList = append(processList, proc)
 			}
 		}
+		if err := processRows.Err(); err != nil {
+			log.Error().Err(err).Msg("Error iterating MySQL process list rows")
+		}
 		metrics.ProcessList = processList
 	}
 
@@ -367,128 +381,130 @@ func (h *MySQLHandler) GetMetrics(c *gin.Context) {
 }
 
 func (h *MySQLHandler) getReplicationStatus(ctx context.Context) *ReplicationStatus {
-	// Try to get slave status first
-	rows, err := h.db.QueryContext(ctx, "SHOW SLAVE STATUS")
-	if err != nil {
-		// If slave status fails, try master status
-		rows, err = h.db.QueryContext(ctx, "SHOW MASTER STATUS")
+	// SHOW REPLICA STATUS exists since MySQL 8.0.22 and MariaDB 10.5.1; MySQL 8.4 removed SHOW SLAVE STATUS.
+	if row := h.queryFirstRow(ctx, "SHOW REPLICA STATUS", "SHOW SLAVE STATUS"); row != nil {
+		if status := replicaStatusFromRow(row); status != nil {
+			return status
+		}
+	}
+
+	// Not a replica: report the binary log position instead. SHOW BINARY LOG STATUS exists since
+	// MySQL 8.2; MySQL 8.4 removed SHOW MASTER STATUS.
+	if row := h.queryFirstRow(ctx, "SHOW BINARY LOG STATUS", "SHOW MASTER STATUS"); row != nil {
+		file := rowString(row, "File")
+		if file != nil {
+			return &ReplicationStatus{
+				MasterLogFile:    file,
+				ReadMasterLogPos: rowInt64(row, "Position"),
+			}
+		}
+	}
+
+	return nil
+}
+
+// queryFirstRow returns the first row, by column name, of the first statement the server accepts, or nil.
+func (h *MySQLHandler) queryFirstRow(ctx context.Context, statements ...string) map[string]interface{} {
+	for _, statement := range statements {
+		rows, err := h.db.QueryContext(ctx, statement)
 		if err != nil {
-			return nil
+			log.Debug().Err(err).Str("statement", statement).Msg("MySQL statement not available")
+			continue
 		}
 		defer rows.Close()
 
-		// Master status has fewer columns
-		if rows.Next() {
-			var file string
-			var position int64
-			var binlogDoDB, binlogIgnoreDB sql.NullString
-			var executedGtidSet sql.NullString
-
-			err := rows.Scan(&file, &position, &binlogDoDB, &binlogIgnoreDB, &executedGtidSet)
-			if err == nil {
-				return &ReplicationStatus{
-					MasterLogFile:    &file,
-					ReadMasterLogPos: &position,
-				}
+		if !rows.Next() {
+			if err := rows.Err(); err != nil {
+				log.Error().Err(err).Str("statement", statement).Msg("Error reading MySQL replication status")
 			}
+			return nil
 		}
-		return nil
-	}
-	defer rows.Close()
 
-	if !rows.Next() {
-		return nil
-	}
-
-	// SHOW SLAVE STATUS returns many columns - use dynamic scanning
-	columns, err := rows.Columns()
-	if err != nil {
-		return nil
-	}
-
-	values := make([]interface{}, len(columns))
-	valuePtrs := make([]interface{}, len(columns))
-	for i := range values {
-		valuePtrs[i] = &values[i]
-	}
-
-	err = rows.Scan(valuePtrs...)
-	if err != nil {
-		return nil
-	}
-
-	// Map column values to struct
-	status := &ReplicationStatus{}
-	columnMap := make(map[string]interface{})
-	for i, col := range columns {
-		if i < len(values) {
-			columnMap[col] = values[i]
+		columns, err := rows.Columns()
+		if err != nil {
+			return nil
 		}
-	}
-
-	// Helper function to convert interface{} to string
-	getString := func(key string) *string {
-		if val, ok := columnMap[key]; ok && val != nil {
-			switch v := val.(type) {
-			case string:
-				if v != "" {
-					return &v
-				}
-			case []byte:
-				if len(v) > 0 {
-					s := string(v)
-					return &s
-				}
-			}
+		values := make([]interface{}, len(columns))
+		valuePtrs := make([]interface{}, len(columns))
+		for i := range values {
+			valuePtrs[i] = &values[i]
 		}
-		return nil
-	}
-
-	// Helper function to convert interface{} to int64
-	getInt64 := func(key string) *int64 {
-		if val, ok := columnMap[key]; ok && val != nil {
-			switch v := val.(type) {
-			case int64:
-				return &v
-			case int32:
-				i := int64(v)
-				return &i
-			case int:
-				i := int64(v)
-				return &i
-			case []byte:
-				// Try to parse as int64
-				var i int64
-				if _, err := fmt.Sscanf(string(v), "%d", &i); err == nil {
-					return &i
-				}
-			}
+		if err := rows.Scan(valuePtrs...); err != nil {
+			log.Error().Err(err).Str("statement", statement).Msg("Failed to scan MySQL replication status")
+			return nil
 		}
-		return nil
-	}
 
-	// Extract key fields
-	status.MasterHost = getString("Master_Host")
-	status.MasterUser = getString("Master_User")
-	if port := getInt64("Master_Port"); port != nil {
-		p := int(*port)
-		status.MasterPort = &p
+		row := make(map[string]interface{}, len(columns))
+		for i, col := range columns {
+			row[col] = values[i]
+		}
+		return row
 	}
-	status.SlaveIORunning = getString("Slave_IO_Running")
-	status.SlaveSQLRunning = getString("Slave_SQL_Running")
-	status.SecondsBehindMaster = getInt64("Seconds_Behind_Master")
-	status.MasterLogFile = getString("Master_Log_File")
-	status.ReadMasterLogPos = getInt64("Read_Master_Log_Pos")
-	status.RelayLogFile = getString("Relay_Log_File")
-	status.RelayLogPos = getInt64("Relay_Log_Pos")
-	status.LastIOError = getString("Last_IO_Error")
-	status.LastSQLError = getString("Last_SQL_Error")
+	return nil
+}
+
+// replicaStatusFromRow maps a row of SHOW REPLICA STATUS (Source_* and Replica_* columns) or
+// SHOW SLAVE STATUS (Master_* and Slave_* columns) to the response fields.
+func replicaStatusFromRow(row map[string]interface{}) *ReplicationStatus {
+	status := &ReplicationStatus{
+		MasterHost:          rowString(row, "Source_Host", "Master_Host"),
+		MasterUser:          rowString(row, "Source_User", "Master_User"),
+		MasterPort:          rowInt64(row, "Source_Port", "Master_Port"),
+		SlaveIORunning:      rowString(row, "Replica_IO_Running", "Slave_IO_Running"),
+		SlaveSQLRunning:     rowString(row, "Replica_SQL_Running", "Slave_SQL_Running"),
+		SecondsBehindMaster: rowInt64(row, "Seconds_Behind_Source", "Seconds_Behind_Master"),
+		MasterLogFile:       rowString(row, "Source_Log_File", "Master_Log_File"),
+		ReadMasterLogPos:    rowInt64(row, "Read_Source_Log_Pos", "Read_Master_Log_Pos"),
+		RelayLogFile:        rowString(row, "Relay_Log_File"),
+		RelayLogPos:         rowInt64(row, "Relay_Log_Pos"),
+		LastIOError:         rowString(row, "Last_IO_Error"),
+		LastSQLError:        rowString(row, "Last_SQL_Error"),
+	}
 
 	// Only return if we got some meaningful data
 	if status.MasterHost != nil || status.SlaveIORunning != nil {
 		return status
 	}
+	return nil
+}
 
+func rowString(row map[string]interface{}, keys ...string) *string {
+	for _, key := range keys {
+		switch v := row[key].(type) {
+		case string:
+			if v != "" {
+				return &v
+			}
+		case []byte:
+			if len(v) > 0 {
+				s := string(v)
+				return &s
+			}
+		}
+	}
+	return nil
+}
+
+func rowInt64(row map[string]interface{}, keys ...string) *int64 {
+	for _, key := range keys {
+		switch v := row[key].(type) {
+		case int64:
+			return &v
+		case int32:
+			i := int64(v)
+			return &i
+		case int:
+			i := int64(v)
+			return &i
+		case uint64:
+			i := int64(v) //nolint:gosec // G115: positions and ports fit in int64
+			return &i
+		case []byte:
+			if i, err := strconv.ParseInt(string(v), 10, 64); err == nil {
+				return &i
+			}
+		}
+	}
 	return nil
 }
 
@@ -549,17 +565,14 @@ func (h *MySQLHandler) getLockInfo(ctx context.Context, processList []ProcessInf
 		lockInfo.WaitingQueries = waitingQueries
 	}
 
-	// Get InnoDB status (contains lock information)
+	// The columns are Type, Name and Status.
+	var statusType, statusName string
 	var innodbStatus sql.NullString
-	err := h.db.QueryRowContext(ctx, "SHOW ENGINE INNODB STATUS").Scan(&innodbStatus)
+	err := h.db.QueryRowContext(ctx, "SHOW ENGINE INNODB STATUS").Scan(&statusType, &statusName, &innodbStatus)
 	if err == nil && innodbStatus.Valid {
 		status := innodbStatus.String
 		lockInfo.InnoDBStatus = &status
-
-		// Extract deadlock information if present
-		if contains(status, "DEADLOCK") || contains(status, "deadlock") {
-			lockInfo.Deadlocks = &status
-		}
+		lockInfo.Deadlocks = latestDeadlock(status)
 	}
 
 	// Only return if we have meaningful data
@@ -570,17 +583,13 @@ func (h *MySQLHandler) getLockInfo(ctx context.Context, processList []ProcessInf
 	return nil
 }
 
-func contains(s, substr string) bool {
-	if len(substr) == 0 {
-		return true
+// InnoDB prints LATEST DETECTED DEADLOCK only after a deadlock, followed by the TRANSACTIONS section.
+func latestDeadlock(status string) *string {
+	_, section, found := strings.Cut(status, "\nLATEST DETECTED DEADLOCK\n------------------------\n")
+	if !found {
+		return nil
 	}
-	if len(s) < len(substr) {
-		return false
-	}
-	for i := 0; i <= len(s)-len(substr); i++ {
-		if s[i:i+len(substr)] == substr {
-			return true
-		}
-	}
-	return false
+	section, _, _ = strings.Cut(section, "\n------------\nTRANSACTIONS\n------------\n")
+	section = strings.TrimSpace(section)
+	return &section
 }

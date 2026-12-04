@@ -1,0 +1,34 @@
+version: "2"
+
+linters:
+  default: standard
+  enable:
+    # The connector gives an AI agent database access: security and result-handling checks too.
+    - gosec
+    - bodyclose
+    - clickhouselint
+    - errorlint
+    - misspell
+    - rowserrcheck
+    - sqlclosecheck
+  settings:
+    gosec:
+      excludes:
+        # errcheck reports unchecked errors already.
+        - G104
+  exclusions:
+    warn-unused: true
+    presets:
+      # Deferred Close() on read-only results and clients; iteration errors are checked with rows.Err().
+      - std-error-handling
+    rules:
+      # Test fixtures contain fake credentials (G101).
+      - path: _test\.go
+        linters:
+          - gosec
+        text: "G101:"
+
+formatters:
+  enable:
+    - gofmt
+    - goimports

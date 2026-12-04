@@ -58,6 +58,7 @@ type RedisConfig struct {
 	Enabled  bool
 	Host     string
 	Port     string
+	Username string
 	Password string
 	// Enables tools that can read values
 	EnableSensitiveTools bool
@@ -107,6 +108,7 @@ func LoadConfig() *Config {
 			Enabled:              getEnvBool("REDIS_ENABLED", false),
 			Host:                 getEnv("REDIS_HOST", "localhost"),
 			Port:                 getEnv("REDIS_PORT", "6379"),
+			Username:             getEnv("REDIS_USERNAME", ""),
 			Password:             getEnv("REDIS_PASSWORD", ""),
 			EnableSensitiveTools: getEnvBool("REDIS_ENABLE_SENSITIVE_TOOLS", false),
 		},

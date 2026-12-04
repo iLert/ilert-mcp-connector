@@ -5,7 +5,9 @@ import (
 	"fmt"
 	"net/http"
 	"os"
+	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/confluentinc/confluent-kafka-go/v2/kafka"
@@ -23,6 +25,9 @@ func buildKafkaConfigMap(config KafkaConfig, timeoutMs int) kafka.ConfigMap {
 	configMap := kafka.ConfigMap{
 		"bootstrap.servers": strings.Join(config.Brokers, ","),
 		"client.id":         config.ClientID,
+		// The admin client is producer-based, where librdkafka defaults this to true: describing a
+		// topic that does not exist would then create it on brokers with auto.create.topics.enable.
+		"allow.auto.create.topics": false,
 	}
 
 	hasSSL := config.SSLCertLocation != "" && config.SSLKeyLocation != ""
@@ -45,7 +50,7 @@ func buildKafkaConfigMap(config KafkaConfig, timeoutMs int) kafka.ConfigMap {
 	if authType == "" || strings.ToUpper(authType) == "NONE" {
 		if hasAuth {
 			authType = "PLAIN"
-			log.Info().Msg("Kafka username/password provided but KAFKA_AUTH_TYPE not set, defaulting to 'PLAIN'")
+			log.Info().Msg("Kafka username/password provided and KAFKA_AUTH_TYPE is unset or none: using PLAIN")
 		}
 	}
 
@@ -105,49 +110,49 @@ func buildKafkaConfigMap(config KafkaConfig, timeoutMs int) kafka.ConfigMap {
 	}
 	configMap["log_level"] = logLevel
 
+	// librdkafka's log lines go through zerolog instead of to stderr as plain text.
+	initKafkaLogging()
+	configMap["go.logs.channel.enable"] = true
+	configMap["go.logs.channel"] = kafkaLogChan
+
 	return configMap
 }
 
-var kafkaLogChan chan kafka.LogEvent
-var kafkaLoggingInitialized bool
+var (
+	kafkaLogChan     = make(chan kafka.LogEvent, 100)
+	kafkaLoggingOnce sync.Once
+)
 
 func initKafkaLogging() {
-	if kafkaLoggingInitialized {
-		return
-	}
-	kafkaLoggingInitialized = true
-
-	kafkaLogChan = make(chan kafka.LogEvent, 100)
-	go func() {
-		for event := range kafkaLogChan {
-			var logEvent *zerolog.Event
-			switch event.Level {
-			case 0, 1, 2:
-				logEvent = log.Fatal()
-			case 3:
-				logEvent = log.Error()
-			case 4:
-				logEvent = log.Warn()
-			case 5, 6:
-				logEvent = log.Info()
-			case 7:
-				logEvent = log.Debug()
-			default:
-				logEvent = log.Info()
+	kafkaLoggingOnce.Do(func() {
+		go func() {
+			for event := range kafkaLogChan {
+				log.WithLevel(kafkaLogLevel(event.Level)).
+					Str("name", event.Name).
+					Str("tag", event.Tag).
+					Int("kafka_log_level", event.Level).
+					Str("component", "librdkafka").
+					Msg(event.Message)
 			}
+		}()
+	})
+}
 
-			logEvent.
-				Str("name", event.Name).
-				Str("tag", event.Tag).
-				Int("level", event.Level).
-				Str("component", "librdkafka").
-				Msg(event.Message)
-		}
-	}()
+// Even librdkafka's most severe levels map to error, so that a log line never ends the connector.
+func kafkaLogLevel(level int) zerolog.Level {
+	switch {
+	case level <= 3:
+		return zerolog.ErrorLevel
+	case level == 4:
+		return zerolog.WarnLevel
+	case level == 7:
+		return zerolog.DebugLevel
+	default:
+		return zerolog.InfoLevel
+	}
 }
 
 func NewKafkaHandler(config KafkaConfig) *KafkaHandler {
-	initKafkaLogging()
 	configMap := buildKafkaConfigMap(config, 10000)
 
 	adminClient, err := kafka.NewAdminClient(&configMap)
@@ -165,35 +170,7 @@ func NewKafkaHandler(config KafkaConfig) *KafkaHandler {
 	}
 }
 
-func processKafkaLogs(logChan chan kafka.LogEvent) {
-	for event := range logChan {
-		var logEvent *zerolog.Event
-		switch event.Level {
-		case 0, 1, 2:
-			logEvent = log.Fatal()
-		case 3:
-			logEvent = log.Error()
-		case 4:
-			logEvent = log.Warn()
-		case 5, 6:
-			logEvent = log.Info()
-		case 7:
-			logEvent = log.Debug()
-		default:
-			logEvent = log.Info()
-		}
-
-		logEvent.
-			Str("name", event.Name).
-			Str("tag", event.Tag).
-			Int("level", event.Level).
-			Str("component", "librdkafka").
-			Msg(event.Message)
-	}
-}
-
 func checkKafkaConnection(config KafkaConfig) error {
-	initKafkaLogging()
 	configMap := buildKafkaConfigMap(config, 5000)
 
 	adminClient, err := kafka.NewAdminClient(&configMap)
@@ -435,8 +412,6 @@ func (h *KafkaHandler) GetConsumerLag(c *gin.Context) {
 		return
 	}
 
-	lagData := make([]ConsumerLagInfo, 0)
-
 	configMap := buildKafkaConfigMap(h.config, 10000)
 	configMap["group.id"] = groupID
 	configMap["enable.auto.commit"] = false
@@ -449,8 +424,6 @@ func (h *KafkaHandler) GetConsumerLag(c *gin.Context) {
 	}
 	defer consumer.Close()
 
-	go processKafkaLogs(consumer.Logs())
-
 	committed, err := consumer.Committed(allPartitions, int(10*time.Second.Milliseconds()))
 	if err != nil {
 		log.Error().Err(err).Str("group", groupID).Msg("Failed to get committed offsets")
@@ -458,58 +431,55 @@ func (h *KafkaHandler) GetConsumerLag(c *gin.Context) {
 		return
 	}
 
-	committedMap := make(map[string]map[int32]kafka.Offset)
-	for _, tp := range committed {
-		topicName := ""
-		if tp.Topic != nil {
-			topicName = *tp.Topic
+	recordKafkaOperation("get_consumer_lag", nil)
+	c.JSON(http.StatusOK, ConsumerLagResponse{
+		GroupID: groupID,
+		Lag:     buildConsumerLag(committed, highWaterMarks.ResultInfos),
+	})
+}
+
+type topicPartitionKey struct {
+	topic     string
+	partition int32
+}
+
+// High watermarks are matched by topic name: kafka.TopicPartition holds the topic as a pointer.
+func buildConsumerLag(committed []kafka.TopicPartition, highWaterMarks map[kafka.TopicPartition]kafka.ListOffsetsResultInfo) []ConsumerLagInfo {
+	watermarks := make(map[topicPartitionKey]kafka.Offset, len(highWaterMarks))
+	for tp, info := range highWaterMarks {
+		if tp.Topic != nil && info.Error.Code() == kafka.ErrNoError {
+			watermarks[topicPartitionKey{*tp.Topic, tp.Partition}] = info.Offset
 		}
-		if committedMap[topicName] == nil {
-			committedMap[topicName] = make(map[int32]kafka.Offset)
-		}
-		committedOffset := tp.Offset
-		if committedOffset < 0 {
-			committedOffset = 0
-		}
-		committedMap[topicName][tp.Partition] = committedOffset
 	}
 
-	for _, tp := range allPartitions {
-		topicName := ""
-		if tp.Topic != nil {
-			topicName = *tp.Topic
-		}
-
-		committedOffset := kafka.Offset(0)
-		if topicMap, ok := committedMap[topicName]; ok {
-			if offset, ok := topicMap[tp.Partition]; ok {
-				committedOffset = offset
-			}
-		}
-
-		highWaterMarkInfo, ok := highWaterMarks.ResultInfos[tp]
-		if !ok || highWaterMarkInfo.Error.Code() != kafka.ErrNoError {
+	lagData := make([]ConsumerLagInfo, 0)
+	for _, tp := range committed {
+		// A negative offset (kafka.OffsetInvalid) means the group has no committed offset for the partition.
+		if tp.Topic == nil || tp.Error != nil || tp.Offset < 0 {
 			continue
 		}
-
-		highWaterMark := highWaterMarkInfo.Offset
-		lag := highWaterMark - committedOffset
+		highWaterMark, ok := watermarks[topicPartitionKey{*tp.Topic, tp.Partition}]
+		if !ok {
+			continue
+		}
+		lag := highWaterMark - tp.Offset
 		if lag < 0 {
 			lag = 0
 		}
-
 		lagData = append(lagData, ConsumerLagInfo{
-			Topic:         topicName,
+			Topic:         *tp.Topic,
 			Partition:     int(tp.Partition),
-			CurrentOffset: int64(committedOffset),
+			CurrentOffset: int64(tp.Offset),
 			HighWaterMark: int64(highWaterMark),
 			Lag:           int64(lag),
 		})
 	}
 
-	recordKafkaOperation("get_consumer_lag", nil)
-	c.JSON(http.StatusOK, ConsumerLagResponse{
-		GroupID: groupID,
-		Lag:     lagData,
+	sort.Slice(lagData, func(i, j int) bool {
+		if lagData[i].Topic != lagData[j].Topic {
+			return lagData[i].Topic < lagData[j].Topic
+		}
+		return lagData[i].Partition < lagData[j].Partition
 	})
+	return lagData
 }

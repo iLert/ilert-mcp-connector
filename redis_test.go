@@ -1,13 +1,20 @@
 package main
 
 import (
+	"bufio"
+	"context"
 	"encoding/json"
+	"fmt"
+	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"reflect"
 	"strconv"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/gin-gonic/gin"
 )
@@ -122,4 +129,143 @@ func tooManyKeysJSON(n int) string {
 	}
 	b, _ := json.Marshal(keys)
 	return string(b)
+}
+
+func TestKeyspaceDatabases(t *testing.T) {
+	tests := []struct {
+		name string
+		info string
+		want []int
+	}{
+		{"empty keyspace", "# Keyspace\r\n", []int{0}},
+		{"databases with keys", "# Keyspace\r\ndb0:keys=10,expires=1,avg_ttl=0,subexpiry=0\r\ndb12:keys=1,expires=0,avg_ttl=0,subexpiry=0\r\ndb3:keys=2,expires=0,avg_ttl=0\r\n", []int{0, 3, 12}},
+		{"database 0 without keys", "# Keyspace\r\ndb1:keys=1,expires=0,avg_ttl=0\r\n", []int{0, 1}},
+		{"other lines", "# Keyspace\r\ndbx:keys=1\r\nfoo:bar\r\n", []int{0}},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := keyspaceDatabases(tt.info); !reflect.DeepEqual(got, tt.want) {
+				t.Errorf("keyspaceDatabases() = %v, want %v", got, tt.want)
+			}
+		})
+	}
+}
+
+// The README's ACL allows only the commands the connector runs; any other command go-redis sends
+// on a new connection, such as CLIENT SETINFO, counts as an error in Redis.
+func TestRedisClientHandshake(t *testing.T) {
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	t.Cleanup(func() { _ = listener.Close() })
+	commands := make(chan []string, 16)
+	go serveFakeRedis(listener, commands)
+
+	host, port, _ := net.SplitHostPort(listener.Addr().String())
+	client := newRedisClient(RedisConfig{Host: host, Port: port, Username: "mcp_connector", Password: "change-me"}, 3)
+	if err := client.Ping(context.Background()).Err(); err != nil {
+		t.Fatalf("ping: %v", err)
+	}
+	if err := client.Close(); err != nil {
+		t.Fatalf("close: %v", err)
+	}
+
+	var got [][]string
+	for command := range commands {
+		got = append(got, command)
+	}
+	want := [][]string{
+		{"hello", "3", "auth", "mcp_connector", "change-me"},
+		{"select", "3"},
+		{"ping"},
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Errorf("commands = %q, want %q", got, want)
+	}
+}
+
+// serveFakeRedis answers one connection as Redis 7 would and passes on each command it receives,
+// in lower case, until the client closes the connection.
+func serveFakeRedis(listener net.Listener, commands chan<- []string) {
+	defer close(commands)
+	conn, err := listener.Accept()
+	if err != nil {
+		return
+	}
+	defer func() { _ = conn.Close() }()
+	_ = conn.SetDeadline(time.Now().Add(5 * time.Second))
+
+	reader := bufio.NewReader(conn)
+	for {
+		command, err := readRESPCommand(reader)
+		if err != nil {
+			return
+		}
+		commands <- command
+		reply := "-ERR unknown command\r\n"
+		switch command[0] {
+		case "hello":
+			reply = "%3\r\n+server\r\n+redis\r\n+version\r\n+7.4.0\r\n+proto\r\n:3\r\n"
+		case "select":
+			reply = "+OK\r\n"
+		case "ping":
+			reply = "+PONG\r\n"
+		}
+		if _, err := io.WriteString(conn, reply); err != nil {
+			return
+		}
+	}
+}
+
+func readRESPCommand(reader *bufio.Reader) ([]string, error) {
+	n, err := readRESPLength(reader, '*')
+	if err != nil {
+		return nil, err
+	}
+	command := make([]string, n)
+	for i := range command {
+		size, err := readRESPLength(reader, '$')
+		if err != nil {
+			return nil, err
+		}
+		arg := make([]byte, size+2) // the argument and \r\n
+		if _, err := io.ReadFull(reader, arg); err != nil {
+			return nil, err
+		}
+		command[i] = strings.ToLower(string(arg[:size]))
+	}
+	return command, nil
+}
+
+func readRESPLength(reader *bufio.Reader, prefix byte) (int, error) {
+	line, err := reader.ReadString('\n')
+	if err != nil {
+		return 0, err
+	}
+	if len(line) < 3 || line[0] != prefix {
+		return 0, fmt.Errorf("unexpected line %q", line)
+	}
+	return strconv.Atoi(strings.TrimSuffix(line[1:], "\r\n"))
+}
+
+func TestParseInfoLine(t *testing.T) {
+	tests := []struct {
+		line, key, value string
+		ok               bool
+	}{
+		{"redis_version:7.4.12", "redis_version", "7.4.12", true},
+		{"listener0:name=tcp,bind=*,bind=-::*,port=6379", "listener0", "name=tcp,bind=*,bind=-::*,port=6379", true},
+		{"executable:/usr/local/bin/redis-server", "executable", "/usr/local/bin/redis-server", true},
+		{"empty:", "empty", "", true},
+		{"no colon", "", "", false},
+		{":value", "", "", false},
+	}
+	for _, tt := range tests {
+		key, value, ok := parseInfoLine(tt.line)
+		if key != tt.key || value != tt.value || ok != tt.ok {
+			t.Errorf("parseInfoLine(%q) = %q, %q, %v; want %q, %q, %v", tt.line, key, value, ok, tt.key, tt.value, tt.ok)
+		}
+	}
 }

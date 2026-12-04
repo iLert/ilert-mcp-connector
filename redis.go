@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -12,6 +13,7 @@ import (
 
 	"github.com/gin-gonic/gin"
 	"github.com/redis/go-redis/v9"
+	"github.com/redis/go-redis/v9/maintnotifications"
 	"github.com/rs/zerolog/log"
 )
 
@@ -30,20 +32,26 @@ func NewRedisHandler(config RedisConfig) *RedisHandler {
 	}
 }
 
-func (h *RedisHandler) getClient(db int) *redis.Client {
+// newRedisClient returns a client for one request, which closes it.
+func newRedisClient(config RedisConfig, db int) *redis.Client {
 	return redis.NewClient(&redis.Options{
-		Addr:     fmt.Sprintf("%s:%s", h.config.Host, h.config.Port),
-		Password: h.config.Password,
+		Addr:     fmt.Sprintf("%s:%s", config.Host, config.Port),
+		Username: config.Username,
+		Password: config.Password,
 		DB:       db,
+		// go-redis would send CLIENT SETINFO, which the README's ACL denies, and CLIENT MAINT_NOTIFICATIONS,
+		// which open-source Redis rejects, on each new connection; Redis counts both as errors.
+		DisableIdentity:          true,
+		MaintNotificationsConfig: &maintnotifications.Config{Mode: maintnotifications.ModeDisabled},
 	})
 }
 
+func (h *RedisHandler) getClient(db int) *redis.Client {
+	return newRedisClient(h.config, db)
+}
+
 func checkRedisConnection(config RedisConfig) error {
-	client := redis.NewClient(&redis.Options{
-		Addr:     fmt.Sprintf("%s:%s", config.Host, config.Port),
-		Password: config.Password,
-		DB:       0,
-	})
+	client := newRedisClient(config, 0)
 	defer client.Close()
 
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
@@ -132,27 +140,28 @@ func (h *RedisHandler) GetKeyInfo(c *gin.Context) {
 		TTL:  int64(ttl.Seconds()),
 	}
 
-	if keyType == "list" {
+	switch keyType {
+	case "list":
 		length, err := client.LLen(ctx, key).Result()
 		if err == nil {
 			info.Size = length
 		}
-	} else if keyType == "set" {
+	case "set":
 		length, err := client.SCard(ctx, key).Result()
 		if err == nil {
 			info.Size = length
 		}
-	} else if keyType == "zset" {
+	case "zset":
 		length, err := client.ZCard(ctx, key).Result()
 		if err == nil {
 			info.Size = length
 		}
-	} else if keyType == "hash" {
+	case "hash":
 		length, err := client.HLen(ctx, key).Result()
 		if err == nil {
 			info.Size = length
 		}
-	} else if keyType == "stream" {
+	case "stream":
 		length, err := client.XLen(ctx, key).Result()
 		if err == nil {
 			info.Size = length
@@ -299,52 +308,48 @@ func (h *RedisHandler) GetMetrics(c *gin.Context) {
 			continue
 		}
 
-		parts := splitString(trimmed, ":")
-		if len(parts) >= 2 {
-			key := trimSpace(parts[0])
-			value := trimSpace(parts[1])
-			if key != "" {
-				if currentSection == "Server" {
-					if metrics.Server == nil {
-						metrics.Server = make(map[string]string)
-					}
-					metrics.Server[key] = value
-				} else if currentSection == "Memory" {
-					if metrics.Memory == nil {
-						metrics.Memory = make(map[string]string)
-					}
-					metrics.Memory[key] = value
-				} else if currentSection == "Stats" {
-					if metrics.Stats == nil {
-						metrics.Stats = make(map[string]string)
-					}
-					metrics.Stats[key] = value
-				} else if currentSection == "Clients" {
-					if metrics.Clients == nil {
-						metrics.Clients = make(map[string]string)
-					}
-					metrics.Clients[key] = value
-				} else if currentSection == "Persistence" {
-					if metrics.Persistence == nil {
-						metrics.Persistence = make(map[string]string)
-					}
-					metrics.Persistence[key] = value
-				} else if currentSection == "Replication" {
-					if metrics.Replication == nil {
-						metrics.Replication = make(map[string]string)
-					}
-					metrics.Replication[key] = value
-				} else if currentSection == "CPU" {
-					if metrics.CPU == nil {
-						metrics.CPU = make(map[string]string)
-					}
-					metrics.CPU[key] = value
-				} else if currentSection == "Keyspace" {
-					if metrics.Keyspace == nil {
-						metrics.Keyspace = make(map[string]string)
-					}
-					metrics.Keyspace[key] = value
+		if key, value, ok := parseInfoLine(trimmed); ok {
+			switch currentSection {
+			case "Server":
+				if metrics.Server == nil {
+					metrics.Server = make(map[string]string)
 				}
+				metrics.Server[key] = value
+			case "Memory":
+				if metrics.Memory == nil {
+					metrics.Memory = make(map[string]string)
+				}
+				metrics.Memory[key] = value
+			case "Stats":
+				if metrics.Stats == nil {
+					metrics.Stats = make(map[string]string)
+				}
+				metrics.Stats[key] = value
+			case "Clients":
+				if metrics.Clients == nil {
+					metrics.Clients = make(map[string]string)
+				}
+				metrics.Clients[key] = value
+			case "Persistence":
+				if metrics.Persistence == nil {
+					metrics.Persistence = make(map[string]string)
+				}
+				metrics.Persistence[key] = value
+			case "Replication":
+				if metrics.Replication == nil {
+					metrics.Replication = make(map[string]string)
+				}
+				metrics.Replication[key] = value
+			case "CPU":
+				if metrics.CPU == nil {
+					metrics.CPU = make(map[string]string)
+				}
+				metrics.CPU[key] = value
+			case "Keyspace":
+				if metrics.Keyspace == nil {
+					metrics.Keyspace = make(map[string]string)
+				}
+				metrics.Keyspace[key] = value
 			}
 		}
 	}
@@ -374,17 +379,22 @@ func (h *RedisHandler) GetInfo(c *gin.Context) {
 		if trimmed == "" || trimmed[0] == '#' {
 			continue
 		}
-		parts := splitString(trimmed, ":")
-		if len(parts) >= 2 {
-			key := trimSpace(parts[0])
-			value := trimSpace(parts[1])
-			if key != "" {
-				infoMap[key] = value
-			}
+		if key, value, ok := parseInfoLine(trimmed); ok {
+			infoMap[key] = value
 		}
 	}
 
 	c.JSON(http.StatusOK, RedisInfoResponse{Info: infoMap})
+}
+
+// Split at the first colon only: values can contain colons, as in bind=-::*.
+func parseInfoLine(line string) (key, value string, ok bool) {
+	key, value, found := strings.Cut(line, ":")
+	key = strings.TrimSpace(key)
+	if !found || key == "" {
+		return "", "", false
+	}
+	return key, strings.TrimSpace(value), true
 }
 
 func (h *RedisHandler) GetDatabases(c *gin.Context) {
@@ -395,12 +405,20 @@ func (h *RedisHandler) GetDatabases(c *gin.Context) {
 	defer cancel()
 
 	configMap, err := client.ConfigGet(ctx, "databases").Result()
-	recordRedisOperation("get_databases", err)
 	if err != nil {
-		log.Debug().Err(err).Msg("CONFIG command not available, using default database 0")
-		c.JSON(http.StatusOK, RedisDatabasesResponse{Databases: []int{0}})
+		// CONFIG is often not permitted (ACLs, managed services): list the databases that hold keys.
+		log.Debug().Err(err).Msg("CONFIG command not available, using the databases in INFO keyspace")
+		keyspace, err := client.Info(ctx, "keyspace").Result()
+		recordRedisOperation("get_databases", err)
+		if err != nil {
+			log.Error().Err(err).Msg("Failed to get Redis INFO keyspace")
+			c.JSON(http.StatusInternalServerError, ErrorResponse{Error: err.Error()})
+			return
+		}
+		c.JSON(http.StatusOK, RedisDatabasesResponse{Databases: keyspaceDatabases(keyspace)})
 		return
 	}
+	recordRedisOperation("get_databases", nil)
 
 	databases := []int{}
 	if dbCountStr, ok := configMap["databases"]; ok {
@@ -416,4 +434,20 @@ func (h *RedisHandler) GetDatabases(c *gin.Context) {
 	}
 
 	c.JSON(http.StatusOK, RedisDatabasesResponse{Databases: databases})
+}
+
+// INFO lists only the databases that hold keys; database 0 is always included.
+func keyspaceDatabases(info string) []int {
+	databases := []int{0}
+	for _, line := range strings.Split(info, "\n") {
+		name, _, found := strings.Cut(strings.TrimSpace(line), ":")
+		if !found || !strings.HasPrefix(name, "db") {
+			continue
+		}
+		if n, err := strconv.Atoi(strings.TrimPrefix(name, "db")); err == nil && n > 0 {
+			databases = append(databases, n)
+		}
+	}
+	sort.Ints(databases)
+	return databases
 }

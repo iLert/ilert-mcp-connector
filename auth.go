@@ -2,6 +2,7 @@ package main
 
 import (
 	"crypto/rand"
+	"crypto/subtle"
 	"encoding/hex"
 	"net/http"
 	"os"
@@ -28,7 +29,8 @@ func initAuth() {
 		log.Fatal().Err(err).Msg("Failed to generate authentication token")
 	}
 	authToken = hex.EncodeToString(tokenBytes)
-	log.Info().Str("token", authToken).Msg("Generated new authentication token")
+	// Warn level, so the token is logged with LOG_LEVEL=warn too: without it the connector cannot be used.
+	log.Warn().Str("token", authToken).Msg("AUTH_TOKEN is not set: generated an authentication token, which changes on every restart")
 }
 
 // AuthMiddleware validates the Authorization header token
@@ -54,7 +56,7 @@ func AuthMiddleware() gin.HandlerFunc {
 			token = strings.TrimSpace(token)
 		}
 
-		if token != authToken {
+		if subtle.ConstantTimeCompare([]byte(token), []byte(authToken)) != 1 {
 			log.Warn().
 				Str("ip", c.ClientIP()).
 				Str("path", c.Request.URL.Path).

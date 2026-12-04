@@ -28,6 +28,35 @@ var errInvalidPostgresDatabase = errors.New("invalid or unreachable database")
 
 const defaultSessionThresholdSecs int64 = 60
 
+// The values of information_schema.columns, read from the system catalogs: that view lists only
+// columns of tables the user holds a privilege on, so the connector would need grants on them.
+const postgresColumnsQuery = `SELECT a.attname,
+		CASE WHEN t.typtype = 'd' THEN
+			CASE WHEN bt.typelem <> 0 AND bt.typlen = -1 THEN 'ARRAY'
+				WHEN nbt.nspname = 'pg_catalog' THEN format_type(t.typbasetype, NULL)
+				ELSE 'USER-DEFINED' END
+		ELSE
+			CASE WHEN t.typelem <> 0 AND t.typlen = -1 THEN 'ARRAY'
+				WHEN nt.nspname = 'pg_catalog' THEN format_type(a.atttypid, NULL)
+				ELSE 'USER-DEFINED' END
+		END,
+		CASE WHEN a.attnotnull OR (t.typtype = 'd' AND t.typnotnull) THEN 'NO' ELSE 'YES' END,
+		CASE WHEN a.attgenerated = '' THEN pg_get_expr(ad.adbin, ad.adrelid) END,
+		information_schema._pg_char_max_length(information_schema._pg_truetypid(a, t), information_schema._pg_truetypmod(a, t)),
+		a.attnum,
+		CASE WHEN a.attidentity IN ('a', 'd') THEN 'YES' ELSE 'NO' END
+	FROM pg_attribute a
+		JOIN pg_class c ON c.oid = a.attrelid
+		JOIN pg_namespace nc ON nc.oid = c.relnamespace
+		JOIN pg_type t ON t.oid = a.atttypid
+		JOIN pg_namespace nt ON nt.oid = t.typnamespace
+		LEFT JOIN (pg_type bt JOIN pg_namespace nbt ON nbt.oid = bt.typnamespace) ON t.typtype = 'd' AND bt.oid = t.typbasetype
+		LEFT JOIN pg_attrdef ad ON ad.adrelid = a.attrelid AND ad.adnum = a.attnum
+	WHERE nc.nspname = $1 AND c.relname = $2
+		AND a.attnum > 0 AND NOT a.attisdropped
+		AND c.relkind IN ('r', 'v', 'f', 'p') AND NOT pg_is_other_temp_schema(nc.oid)
+	ORDER BY a.attnum`
+
 func parseSessionThreshold(param string) int64 {
 	if param == "" {
 		return defaultSessionThresholdSecs
@@ -258,11 +287,7 @@ func (h *PostgresHandler) DescribeTable(c *gin.Context) {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 
-	query := `SELECT column_name, data_type, is_nullable, column_default, character_maximum_length, ordinal_position, is_identity
-		FROM information_schema.columns
-		WHERE table_schema = $1 AND table_name = $2
-		ORDER BY ordinal_position`
-	rows, err := db.QueryContext(ctx, query, schema, table)
+	rows, err := db.QueryContext(ctx, postgresColumnsQuery, schema, table)
 	recordPostgresOperation("describe_table", err)
 	updatePostgresConnectionMetrics(h.db)
 	if err != nil {
@@ -418,6 +443,9 @@ func (h *PostgresHandler) getActivity(ctx context.Context) []PgProcessInfo {
 			Query:           nullStrPtr(queryText),
 		})
 	}
+	if err := rows.Err(); err != nil {
+		log.Error().Err(err).Msg("Error iterating pg_stat_activity rows")
+	}
 	return activity
 }
 
@@ -445,6 +473,9 @@ func (h *PostgresHandler) getDatabaseStats(ctx context.Context) []PgDatabaseStat
 		}
 		s.CacheHitRatio = computeCacheHitRatio(s.BlksHit, s.BlksRead)
 		stats = append(stats, s)
+	}
+	if err := rows.Err(); err != nil {
+		log.Error().Err(err).Msg("Error iterating pg_stat_database rows")
 	}
 	return stats
 }
@@ -477,6 +508,9 @@ func (h *PostgresHandler) getSettings(ctx context.Context) map[string]string {
 		if err := rows.Scan(&name, &setting); err == nil {
 			settings[name] = setting
 		}
+	}
+	if err := rows.Err(); err != nil {
+		log.Error().Err(err).Msg("Error iterating pg_settings rows")
 	}
 	return settings
 }
@@ -512,6 +546,9 @@ func (h *PostgresHandler) getReplicationInfo(ctx context.Context) *PgReplication
 				FlushLag:        nullStrPtr(flushLag),
 				ReplayLag:       nullStrPtr(replayLag),
 			})
+		}
+		if err := rows.Err(); err != nil {
+			log.Error().Err(err).Msg("Error iterating pg_stat_replication rows")
 		}
 		info.Replicas = replicas
 	}
@@ -645,6 +682,9 @@ func (h *PostgresHandler) getConnectionStats(ctx context.Context) *PostgresConne
 		}
 		groups = append(groups, g)
 	}
+	if err := rows.Err(); err != nil {
+		log.Error().Err(err).Msg("Error iterating connection count rows")
+	}
 
 	return aggregatePostgresConnections(groups, maxConnections, reserved)
 }
@@ -678,6 +718,9 @@ func (h *PostgresHandler) getLockInfo(ctx context.Context) *PgLockInfo {
 				BlockedUser:  nullStrPtr(user),
 				BlockingPIDs: parsePgIntArray(blockingPids),
 			})
+		}
+		if err := rows.Err(); err != nil {
+			log.Error().Err(err).Msg("Error iterating blocked query rows")
 		}
 		if len(blocked) > 0 {
 			info.BlockedQueries = blocked
@@ -748,6 +791,9 @@ func (h *PostgresHandler) querySessionIssues(ctx context.Context, query string, 
 		issue.Query = nullStrPtr(queryText)
 		issues = append(issues, issue)
 	}
+	if err := rows.Err(); err != nil {
+		log.Error().Err(err).Msg("Error iterating session issue rows")
+	}
 	return issues
 }
 
@@ -808,6 +854,9 @@ func (h *PostgresHandler) getVacuumInfo(ctx context.Context) *PgVacuumInfo {
 			t.LastVacuum = nullTimeStr(lastVacuum)
 			t.LastAutovacuum = nullTimeStr(lastAutovacuum)
 			tables = append(tables, t)
+		}
+		if err := rows.Err(); err != nil {
+			log.Error().Err(err).Msg("Error iterating pg_stat_user_tables rows")
 		}
 		info.TablesByDeadTuples = tables
 	}

@@ -2,7 +2,10 @@ package main
 
 import (
 	"context"
+	"database/sql"
+	"errors"
 	"fmt"
+	"math"
 	"net/http"
 	"time"
 
@@ -17,28 +20,24 @@ type ClickHouseHandler struct {
 	conn   driver.Conn
 }
 
-func NewClickHouseHandler(config ClickHouseConfig) *ClickHouseHandler {
-	options := &clickhouse.Options{
+func clickHouseOptions(config ClickHouseConfig) *clickhouse.Options {
+	return &clickhouse.Options{
 		Addr: []string{fmt.Sprintf("%s:%s", config.Host, config.Port)},
 		Auth: clickhouse.Auth{
 			Username: config.User,
 			Password: config.Password,
 			Database: config.Database,
 		},
+		// The driver dials without the request's context and waits 30 seconds by default.
+		DialTimeout: 5 * time.Second,
 	}
+}
 
-	conn, err := clickhouse.Open(options)
+func NewClickHouseHandler(config ClickHouseConfig) *ClickHouseHandler {
+	// Open does not connect, so the handler works once ClickHouse becomes reachable.
+	conn, err := clickhouse.Open(clickHouseOptions(config))
 	if err != nil {
-		return &ClickHouseHandler{
-			config: config,
-			conn:   nil,
-		}
-	}
-
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-	if err := conn.Ping(ctx); err != nil {
-		conn.Close()
+		log.Error().Err(err).Msg("Invalid ClickHouse connection options")
 		return &ClickHouseHandler{
 			config: config,
 			conn:   nil,
@@ -52,16 +51,7 @@ func NewClickHouseHandler(config ClickHouseConfig) *ClickHouseHandler {
 }
 
 func checkClickHouseConnection(config ClickHouseConfig) error {
-	options := &clickhouse.Options{
-		Addr: []string{fmt.Sprintf("%s:%s", config.Host, config.Port)},
-		Auth: clickhouse.Auth{
-			Username: config.User,
-			Password: config.Password,
-			Database: config.Database,
-		},
-	}
-
-	conn, err := clickhouse.Open(options)
+	conn, err := clickhouse.Open(clickHouseOptions(config))
 	if err != nil {
 		return err
 	}
@@ -103,6 +93,12 @@ func (h *ClickHouseHandler) GetDatabases(c *gin.Context) {
 		databases = append(databases, dbName)
 	}
 
+	if err := rows.Err(); err != nil {
+		log.Error().Err(err).Msg("Error iterating database rows")
+		c.JSON(http.StatusInternalServerError, ErrorResponse{Error: err.Error()})
+		return
+	}
+
 	c.JSON(http.StatusOK, DatabasesResponse{Databases: databases})
 }
 
@@ -141,6 +137,12 @@ func (h *ClickHouseHandler) GetTables(c *gin.Context) {
 		tables = append(tables, tableName)
 	}
 
+	if err := rows.Err(); err != nil {
+		log.Error().Err(err).Str("database", database).Msg("Error iterating table rows")
+		c.JSON(http.StatusInternalServerError, ErrorResponse{Error: err.Error()})
+		return
+	}
+
 	c.JSON(http.StatusOK, TablesResponse{
 		Database: database,
 		Tables:   tables,
@@ -168,7 +170,7 @@ func (h *ClickHouseHandler) DescribeTable(c *gin.Context) {
 
 	query := `
 		SELECT
-			name, type, default_kind, default_expression, comment, codec_expression, ttl_expression
+			name, type, default_kind, default_expression, comment, compression_codec
 		FROM system.columns
 		WHERE database = ? AND table = ?
 		ORDER BY position
@@ -186,9 +188,9 @@ func (h *ClickHouseHandler) DescribeTable(c *gin.Context) {
 	columns := make([]ClickHouseColumnInfo, 0)
 	for rows.Next() {
 		var col ClickHouseColumnInfo
-		var defaultKind, defaultExpr, comment, codecExpr, ttlExpr *string
+		var defaultKind, defaultExpr, comment, codecExpr *string
 
-		err := rows.Scan(&col.Name, &col.Type, &defaultKind, &defaultExpr, &comment, &codecExpr, &ttlExpr)
+		err := rows.Scan(&col.Name, &col.Type, &defaultKind, &defaultExpr, &comment, &codecExpr)
 		if err != nil {
 			log.Error().Err(err).Str("database", database).Str("table", table).Msg("Failed to scan table column")
 			c.JSON(http.StatusInternalServerError, ErrorResponse{Error: err.Error()})
@@ -207,11 +209,14 @@ func (h *ClickHouseHandler) DescribeTable(c *gin.Context) {
 		if codecExpr != nil && *codecExpr != "" {
 			col.CodecExpr = codecExpr
 		}
-		if ttlExpr != nil && *ttlExpr != "" {
-			col.TTLExpr = ttlExpr
-		}
 
 		columns = append(columns, col)
+	}
+
+	if err := rows.Err(); err != nil {
+		log.Error().Err(err).Str("database", database).Str("table", table).Msg("Error iterating table column rows")
+		c.JSON(http.StatusInternalServerError, ErrorResponse{Error: err.Error()})
+		return
 	}
 
 	// Get table info
@@ -223,9 +228,14 @@ func (h *ClickHouseHandler) DescribeTable(c *gin.Context) {
 	`
 
 	var engine, primaryKey, sortingKey, partitionKey string
-	var totalRows, totalBytes uint64
+	var totalRows, totalBytes *uint64 // Nullable(UInt64)
 
 	err = h.conn.QueryRow(ctx, infoQuery, database, table).Scan(&engine, &totalRows, &totalBytes, &primaryKey, &sortingKey, &partitionKey)
+	if errors.Is(err, sql.ErrNoRows) {
+		log.Warn().Str("database", database).Str("table", table).Msg("ClickHouse table not found")
+		c.JSON(http.StatusNotFound, ErrorResponse{Error: "table not found"})
+		return
+	}
 	if err != nil {
 		log.Error().Err(err).Str("database", database).Str("table", table).Msg("Failed to get table info")
 		c.JSON(http.StatusInternalServerError, ErrorResponse{Error: err.Error()})
@@ -261,63 +271,104 @@ func (h *ClickHouseHandler) GetMetrics(c *gin.Context) {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 
+	// A system table that fails below is only logged, as the user may lack the grant for it. The ping
+	// tells an unreachable ClickHouse apart, instead of answering 200 with no metrics.
+	if err := h.conn.Ping(ctx); err != nil {
+		recordClickHouseOperation("get_metrics", err)
+		log.Error().Err(err).Msg("Failed to reach ClickHouse")
+		c.JSON(http.StatusInternalServerError, ErrorResponse{Error: err.Error()})
+		return
+	}
+
 	metrics := ClickHouseMetrics{}
 
 	metricsRows, err := h.conn.Query(ctx, "SELECT metric, value FROM system.metrics")
 	if err == nil {
 		defer metricsRows.Close()
+		skipped := skippedRows{table: "system.metrics"}
 		metricsMap := make(map[string]float64)
 		for metricsRows.Next() {
 			var metric string
-			var value float64
-			if err := metricsRows.Scan(&metric, &value); err == nil {
-				metricsMap[metric] = value
+			var value int64 // system.metrics.value is Int64
+			if err := metricsRows.Scan(&metric, &value); err != nil {
+				skipped.add(err)
+				continue
 			}
+			metricsMap[metric] = float64(value)
+		}
+		skipped.log()
+		if err := metricsRows.Err(); err != nil {
+			log.Error().Err(err).Msg("Error iterating ClickHouse system.metrics rows")
 		}
 		metrics.Metrics = metricsMap
+	} else {
+		logSystemTableError("system.metrics", err)
 	}
 
 	// Get system.events
 	eventsRows, err := h.conn.Query(ctx, "SELECT event, value FROM system.events")
 	if err == nil {
 		defer eventsRows.Close()
+		skipped := skippedRows{table: "system.events"}
 		eventsMap := make(map[string]uint64)
 		for eventsRows.Next() {
 			var event string
 			var value uint64
-			if err := eventsRows.Scan(&event, &value); err == nil {
-				eventsMap[event] = value
+			if err := eventsRows.Scan(&event, &value); err != nil {
+				skipped.add(err)
+				continue
 			}
+			eventsMap[event] = value
+		}
+		skipped.log()
+		if err := eventsRows.Err(); err != nil {
+			log.Error().Err(err).Msg("Error iterating ClickHouse system.events rows")
 		}
 		metrics.Events = eventsMap
+	} else {
+		logSystemTableError("system.events", err)
 	}
 
 	// Get system.asynchronous_metrics
 	asyncRows, err := h.conn.Query(ctx, "SELECT metric, value FROM system.asynchronous_metrics")
 	if err == nil {
 		defer asyncRows.Close()
+		skipped := skippedRows{table: "system.asynchronous_metrics"}
 		asyncMap := make(map[string]float64)
 		for asyncRows.Next() {
 			var metric string
 			var value float64
-			if err := asyncRows.Scan(&metric, &value); err == nil {
+			if err := asyncRows.Scan(&metric, &value); err != nil {
+				skipped.add(err)
+				continue
+			}
+			// NaN and ±Inf (e.g. DiskAvailable on some disks) cannot be encoded as JSON.
+			if isFinite(value) {
 				asyncMap[metric] = value
 			}
 		}
+		skipped.log()
+		if err := asyncRows.Err(); err != nil {
+			log.Error().Err(err).Msg("Error iterating ClickHouse system.asynchronous_metrics rows")
+		}
 		metrics.AsynchronousMetrics = asyncMap
+	} else {
+		logSystemTableError("system.asynchronous_metrics", err)
 	}
 
-	// Get system.replicas (replication status)
+	// The casts keep the Go types stable across ClickHouse versions, which changed some column widths.
 	replicasRows, err := h.conn.Query(ctx, `
 		SELECT
-			database, table, is_leader, is_readonly, is_session_expired,
-			future_parts, parts_to_check, zookeeper_path, replica_path,
-			columns_version, queue_size, inserts_in_queue, merges_in_queue,
-			log_max_index, log_pointer, total_replicas, active_replicas, lost_part_count
+			database, table, toUInt8(is_leader), toUInt8(is_readonly), toUInt8(is_session_expired),
+			toUInt32(future_parts), toUInt32(parts_to_check), zookeeper_path, replica_path,
+			toInt32(columns_version), toUInt32(queue_size), toUInt32(inserts_in_queue), toUInt32(merges_in_queue),
+			toUInt64(log_max_index), toUInt64(log_pointer), toUInt32(total_replicas), toUInt32(active_replicas),
+			toUInt64(lost_part_count)
 		FROM system.replicas
 	`)
 	if err == nil {
 		defer replicasRows.Close()
+		skipped := skippedRows{table: "system.replicas"}
 		replicas := make([]ClickHouseReplica, 0)
 		for replicasRows.Next() {
 			var replica ClickHouseReplica
@@ -329,24 +380,33 @@ func (h *ClickHouseHandler) GetMetrics(c *gin.Context) {
 				&replica.LogMaxIndex, &replica.LogPointer, &replica.TotalReplicas,
 				&replica.ActiveReplicas, &replica.LostPartCount,
 			)
-			if err == nil {
-				replicas = append(replicas, replica)
+			if err != nil {
+				skipped.add(err)
+				continue
 			}
+			replicas = append(replicas, replica)
+		}
+		skipped.log()
+		if err := replicasRows.Err(); err != nil {
+			log.Error().Err(err).Msg("Error iterating ClickHouse system.replicas rows")
 		}
 		if len(replicas) > 0 {
 			metrics.Replicas = replicas
 		}
+	} else {
+		logSystemTableError("system.replicas", err)
 	}
 
 	// Get system.processes (running queries)
 	processesRows, err := h.conn.Query(ctx, `
 		SELECT
-			query_id, user, address, elapsed, read_rows, read_bytes,
-			total_rows_approx, written_rows, written_bytes, memory_usage, query
+			query_id, user, toString(address), elapsed, read_rows, read_bytes,
+			total_rows_approx, written_rows, written_bytes, toInt64(memory_usage), query
 		FROM system.processes
 	`)
 	if err == nil {
 		defer processesRows.Close()
+		skipped := skippedRows{table: "system.processes"}
 		processes := make([]ClickHouseProcess, 0)
 		for processesRows.Next() {
 			var process ClickHouseProcess
@@ -356,24 +416,33 @@ func (h *ClickHouseHandler) GetMetrics(c *gin.Context) {
 				&process.WrittenRows, &process.WrittenBytes, &process.MemoryUsage,
 				&process.Query,
 			)
-			if err == nil {
-				processes = append(processes, process)
+			if err != nil {
+				skipped.add(err)
+				continue
 			}
+			processes = append(processes, process)
+		}
+		skipped.log()
+		if err := processesRows.Err(); err != nil {
+			log.Error().Err(err).Msg("Error iterating ClickHouse system.processes rows")
 		}
 		if len(processes) > 0 {
 			metrics.Processes = processes
 		}
+	} else {
+		logSystemTableError("system.processes", err)
 	}
 
 	// Get system.merges (merge operations)
 	mergesRows, err := h.conn.Query(ctx, `
 		SELECT
-			database, table, elapsed, progress, num_parts_to_merge,
-			rows_read, bytes_read_uncompressed, rows_written, bytes_written_uncompressed, memory_usage
+			database, table, elapsed, progress, num_parts,
+			rows_read, bytes_read_uncompressed, rows_written, bytes_written_uncompressed, toUInt64(memory_usage)
 		FROM system.merges
 	`)
 	if err == nil {
 		defer mergesRows.Close()
+		skipped := skippedRows{table: "system.merges"}
 		merges := make([]ClickHouseMerge, 0)
 		for mergesRows.Next() {
 			var merge ClickHouseMerge
@@ -382,51 +451,100 @@ func (h *ClickHouseHandler) GetMetrics(c *gin.Context) {
 				&merge.NumPartsToMerge, &merge.RowsRead, &merge.BytesRead,
 				&merge.RowsWritten, &merge.BytesWritten, &merge.MemoryUsage,
 			)
-			if err == nil {
-				merges = append(merges, merge)
+			if err != nil {
+				skipped.add(err)
+				continue
 			}
+			merges = append(merges, merge)
+		}
+		skipped.log()
+		if err := mergesRows.Err(); err != nil {
+			log.Error().Err(err).Msg("Error iterating ClickHouse system.merges rows")
 		}
 		if len(merges) > 0 {
 			metrics.Merges = merges
 		}
+	} else {
+		logSystemTableError("system.merges", err)
 	}
 
 	// Get system.mutations (mutation operations)
 	mutationsRows, err := h.conn.Query(ctx, `
 		SELECT
-			database, table, mutation_id, command, create_time, block_numbers,
-			parts_to_do, is_done, latest_failed_part, latest_fail_time, latest_fail_reason
+			database, table, mutation_id, command, create_time, toString(block_numbers.number),
+			toInt64(parts_to_do), is_done, latest_failed_part, latest_fail_time, latest_fail_reason
 		FROM system.mutations
 	`)
 	if err == nil {
 		defer mutationsRows.Close()
+		skipped := skippedRows{table: "system.mutations"}
 		mutations := make([]ClickHouseMutation, 0)
 		for mutationsRows.Next() {
 			var mutation ClickHouseMutation
-			var latestFailedPart, latestFailTime, latestFailReason *string
+			var createTime, latestFailTime time.Time
+			var latestFailedPart, latestFailReason string
 			err := mutationsRows.Scan(
 				&mutation.Database, &mutation.Table, &mutation.MutationID, &mutation.Command,
-				&mutation.CreateTime, &mutation.BlockNumbers, &mutation.PartsToDo, &mutation.IsDone,
+				&createTime, &mutation.BlockNumbers, &mutation.PartsToDo, &mutation.IsDone,
 				&latestFailedPart, &latestFailTime, &latestFailReason,
 			)
-			if err == nil {
-				if latestFailedPart != nil && *latestFailedPart != "" {
-					mutation.LatestFailedPart = latestFailedPart
-				}
-				if latestFailTime != nil && *latestFailTime != "" {
-					mutation.LatestFailTime = latestFailTime
-				}
-				if latestFailReason != nil && *latestFailReason != "" {
-					mutation.LatestFailReason = latestFailReason
-				}
-				mutations = append(mutations, mutation)
+			if err != nil {
+				skipped.add(err)
+				continue
 			}
+			mutation.CreateTime = createTime.UTC().Format(time.RFC3339)
+			if latestFailedPart != "" {
+				mutation.LatestFailedPart = &latestFailedPart
+			}
+			// latest_fail_time is 1970-01-01 when the mutation has not failed.
+			if latestFailTime.Unix() > 0 {
+				failTime := latestFailTime.UTC().Format(time.RFC3339)
+				mutation.LatestFailTime = &failTime
+			}
+			if latestFailReason != "" {
+				mutation.LatestFailReason = &latestFailReason
+			}
+			mutations = append(mutations, mutation)
+		}
+		skipped.log()
+		if err := mutationsRows.Err(); err != nil {
+			log.Error().Err(err).Msg("Error iterating ClickHouse system.mutations rows")
 		}
 		if len(mutations) > 0 {
 			metrics.Mutations = mutations
 		}
+	} else {
+		logSystemTableError("system.mutations", err)
 	}
 
 	recordClickHouseOperation("get_metrics", nil)
 	c.JSON(http.StatusOK, metrics)
+}
+
+func logSystemTableError(table string, err error) {
+	log.Warn().Err(err).Str("table", table).Msg("Failed to query ClickHouse system table")
+}
+
+// skippedRows counts the rows that could not be scanned, so the error is logged once per table.
+type skippedRows struct {
+	table string
+	count int
+	err   error
+}
+
+func (s *skippedRows) add(err error) {
+	if s.count == 0 {
+		s.err = err
+	}
+	s.count++
+}
+
+func (s *skippedRows) log() {
+	if s.count > 0 {
+		log.Warn().Err(s.err).Str("table", s.table).Int("rows", s.count).Msg("Skipped ClickHouse rows that could not be scanned")
+	}
+}
+
+func isFinite(v float64) bool {
+	return !math.IsNaN(v) && !math.IsInf(v, 0)
 }
