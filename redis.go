@@ -13,6 +13,7 @@ import (
 
 	"github.com/gin-gonic/gin"
 	"github.com/redis/go-redis/v9"
+	"github.com/redis/go-redis/v9/maintnotifications"
 	"github.com/rs/zerolog/log"
 )
 
@@ -31,20 +32,28 @@ func NewRedisHandler(config RedisConfig) *RedisHandler {
 	}
 }
 
-func (h *RedisHandler) getClient(db int) *redis.Client {
+// newRedisClient returns a client for one request, which closes it.
+func newRedisClient(config RedisConfig, db int) *redis.Client {
 	return redis.NewClient(&redis.Options{
-		Addr:     fmt.Sprintf("%s:%s", h.config.Host, h.config.Port),
-		Password: h.config.Password,
+		Addr:     fmt.Sprintf("%s:%s", config.Host, config.Port),
+		Username: config.Username,
+		Password: config.Password,
 		DB:       db,
+		// On each new connection, go-redis also sends CLIENT SETINFO, which the
+		// ACL in the README denies, and CLIENT MAINT_NOTIFICATIONS, which
+		// open-source Redis rejects. Redis would count both as errors on every
+		// request.
+		DisableIdentity:          true,
+		MaintNotificationsConfig: &maintnotifications.Config{Mode: maintnotifications.ModeDisabled},
 	})
 }
 
+func (h *RedisHandler) getClient(db int) *redis.Client {
+	return newRedisClient(h.config, db)
+}
+
 func checkRedisConnection(config RedisConfig) error {
-	client := redis.NewClient(&redis.Options{
-		Addr:     fmt.Sprintf("%s:%s", config.Host, config.Port),
-		Password: config.Password,
-		DB:       0,
-	})
+	client := newRedisClient(config, 0)
 	defer client.Close()
 
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)

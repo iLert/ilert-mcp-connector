@@ -256,10 +256,11 @@ Connections to ClickHouse are not encrypted; there is no TLS setting yet.
 | `REDIS_ENABLED` | `false` | Enables the `/redis` endpoints |
 | `REDIS_HOST` | `localhost` | Host |
 | `REDIS_PORT` | `6379` | Port |
-| `REDIS_PASSWORD` | | Password (`AUTH` as the default user) |
+| `REDIS_USERNAME` | | ACL user (Redis 6 or later); without it, the connector authenticates as the default user |
+| `REDIS_PASSWORD` | | Password of that user |
 | `REDIS_ENABLE_SENSITIVE_TOOLS` | `false` | Enables `GET /redis/databases/:database/values`, which returns stored values |
 
-Connections to Redis are not encrypted, and there is no setting for an ACL username.
+Connections to Redis are not encrypted; there is no TLS setting yet.
 
 ## Database users
 
@@ -325,16 +326,18 @@ text of past queries of all users.
 
 Redis: the connector runs `PING`, `SELECT`, `SCAN`, `TYPE`, `TTL`, `LLEN`, `SCARD`, `ZCARD`, `HLEN`,
 `XLEN`, `MEMORY USAGE`, `OBJECT ENCODING`, `INFO` and, with `REDIS_ENABLE_SENSITIVE_TOOLS=true`, `MGET`.
-It authenticates as the default user, as there is no username setting. If that user has an ACL, it
-needs at least these rules, plus `+mget` for reading values:
+On Redis 6 or later, give it its own ACL user with only these commands, plus `+mget` for reading
+values, and set `REDIS_USERNAME` and `REDIS_PASSWORD`:
 
 ```text
-~* -@all +ping +select +scan +type +ttl +llen +scard +zcard +hlen +xlen +memory|usage +object|encoding +info
+ACL SETUSER mcp_connector on >change-me ~* -@all +ping +select +scan +type +ttl +llen +scard +zcard +hlen +xlen +memory|usage +object|encoding +info
 ```
 
+`ACL SETUSER` lasts until Redis restarts, so also add the user to your ACL file or `redis.conf`.
+
 The connector also tries `CONFIG GET databases` to list all databases, and lists database `0` and the
-databases that hold keys when `CONFIG` is not allowed. Do not allow `+config|get` for this: it returns
-every setting, including passwords.
+databases that hold keys when `CONFIG` is not allowed; Redis records each denied `CONFIG GET` in
+`ACL LOG`. Do not allow `+config|get` for this: it returns every setting, including passwords.
 
 Kafka: the connector reads cluster metadata, lists and describes consumer groups, lists offsets, and
 fetches the committed offsets of the group passed to the lag endpoint. It does not produce, consume

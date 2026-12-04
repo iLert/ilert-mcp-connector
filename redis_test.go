@@ -1,7 +1,12 @@
 package main
 
 import (
+	"bufio"
+	"context"
 	"encoding/json"
+	"fmt"
+	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -9,6 +14,7 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/gin-gonic/gin"
 )
@@ -144,4 +150,104 @@ func TestKeyspaceDatabases(t *testing.T) {
 			}
 		})
 	}
+}
+
+// The README's Redis ACL allows only the commands the connector runs. Unless told not to, go-redis
+// sends more on each new connection, such as CLIENT SETINFO and CLIENT MAINT_NOTIFICATIONS, and
+// Redis counts each of them as an error.
+func TestRedisClientHandshake(t *testing.T) {
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	t.Cleanup(func() { _ = listener.Close() })
+	commands := make(chan []string, 16)
+	go serveFakeRedis(listener, commands)
+
+	host, port, _ := net.SplitHostPort(listener.Addr().String())
+	client := newRedisClient(RedisConfig{Host: host, Port: port, Username: "mcp_connector", Password: "change-me"}, 3)
+	if err := client.Ping(context.Background()).Err(); err != nil {
+		t.Fatalf("ping: %v", err)
+	}
+	if err := client.Close(); err != nil {
+		t.Fatalf("close: %v", err)
+	}
+
+	var got [][]string
+	for command := range commands {
+		got = append(got, command)
+	}
+	want := [][]string{
+		{"hello", "3", "auth", "mcp_connector", "change-me"},
+		{"select", "3"},
+		{"ping"},
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Errorf("commands = %q, want %q", got, want)
+	}
+}
+
+// serveFakeRedis answers one connection as Redis 7 would and passes on each command it receives,
+// in lower case, until the client closes the connection.
+func serveFakeRedis(listener net.Listener, commands chan<- []string) {
+	defer close(commands)
+	conn, err := listener.Accept()
+	if err != nil {
+		return
+	}
+	defer func() { _ = conn.Close() }()
+	_ = conn.SetDeadline(time.Now().Add(5 * time.Second))
+
+	reader := bufio.NewReader(conn)
+	for {
+		command, err := readRESPCommand(reader)
+		if err != nil {
+			return
+		}
+		commands <- command
+		reply := "-ERR unknown command\r\n"
+		switch command[0] {
+		case "hello":
+			reply = "%3\r\n+server\r\n+redis\r\n+version\r\n+7.4.0\r\n+proto\r\n:3\r\n"
+		case "select":
+			reply = "+OK\r\n"
+		case "ping":
+			reply = "+PONG\r\n"
+		}
+		if _, err := io.WriteString(conn, reply); err != nil {
+			return
+		}
+	}
+}
+
+// readRESPCommand reads a command as Redis clients send it: an array of bulk strings.
+func readRESPCommand(reader *bufio.Reader) ([]string, error) {
+	n, err := readRESPLength(reader, '*')
+	if err != nil {
+		return nil, err
+	}
+	command := make([]string, n)
+	for i := range command {
+		size, err := readRESPLength(reader, '$')
+		if err != nil {
+			return nil, err
+		}
+		arg := make([]byte, size+2) // the argument and \r\n
+		if _, err := io.ReadFull(reader, arg); err != nil {
+			return nil, err
+		}
+		command[i] = strings.ToLower(string(arg[:size]))
+	}
+	return command, nil
+}
+
+func readRESPLength(reader *bufio.Reader, prefix byte) (int, error) {
+	line, err := reader.ReadString('\n')
+	if err != nil {
+		return 0, err
+	}
+	if len(line) < 3 || line[0] != prefix {
+		return 0, fmt.Errorf("unexpected line %q", line)
+	}
+	return strconv.Atoi(strings.TrimSuffix(line[1:], "\r\n"))
 }
