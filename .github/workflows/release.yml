@@ -1,120 +1,116 @@
 name: Release
 
 on:
-  push:
-    tags:
-      - "v*.*.*"
+  workflow_dispatch:
+    inputs:
+      version:
+        description: Version to release, without the v (for example 0.1.0)
+        required: true
+        type: string
 
 permissions: {}
 
 concurrency:
-  group: release-${{ github.ref }}
-  cancel-in-progress: false
+  group: release
+  queue: max
 
 env:
   IMAGE: ghcr.io/ilert/ilert-mcp-connector
 
 defaults:
   run:
-    shell: bash # with -o pipefail, so a failing command in a pipeline fails the step
+    shell: bash
 
 jobs:
   check:
-    name: Check the tag
-    # Deleting a tag also sends a push event; nothing is released for it.
-    if: ${{ !github.event.deleted }}
+    name: Check the version
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
-      contents: read # compare the tagged commit with the default branch
+      contents: read
+    outputs:
+      prerelease: ${{ steps.check.outputs.prerelease }}
     steps:
-      - name: Check that the tagged commit is on the default branch
+      - name: Check the branch, the version and the tag
+        id: check
         env:
           GH_TOKEN: ${{ github.token }}
           REPO: ${{ github.repository }}
-          TAG: ${{ github.ref_name }}
+          VERSION: ${{ inputs.version }}
           DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
         run: |
-          status="$(gh api "repos/$REPO/compare/$DEFAULT_BRANCH...$GITHUB_SHA" --jq .status)"
-          case "$status" in
-            identical|behind) ;;
-            *)
-              echo "::error::$TAG ($GITHUB_SHA) is not on $DEFAULT_BRANCH."
-              exit 1
-              ;;
-          esac
+          if [ "$GITHUB_REF" != "refs/heads/$DEFAULT_BRANCH" ]; then
+            echo "::error::Releases are made from $DEFAULT_BRANCH, not from $GITHUB_REF_NAME."
+            exit 1
+          fi
+          if [[ ! "$VERSION" =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-[0-9A-Za-z.-]+)?$ ]]; then
+            echo "::error::$VERSION is not a version (MAJOR.MINOR.PATCH or MAJOR.MINOR.PATCH-PRERELEASE, without a v)."
+            exit 1
+          fi
+          if output="$(gh api "repos/$REPO/git/ref/tags/v$VERSION" 2>&1)"; then
+            echo "::error::Tag v$VERSION exists already."
+            exit 1
+          fi
+          if ! grep -q 'HTTP 404' <<< "$output"; then
+            echo "$output"
+            echo "::error::Could not check whether tag v$VERSION exists."
+            exit 1
+          fi
+          prerelease=false
+          if [[ "$VERSION" == *-* ]]; then
+            prerelease=true
+          fi
+          echo "prerelease=$prerelease" >> "$GITHUB_OUTPUT"
 
   ci:
     name: CI
     needs: check
-    # Same commit as this workflow. `./` instead of the newer `$/` form because
-    # actionlint does not accept `$/` yet.
     uses: ./.github/workflows/ci.yml # zizmor: ignore[self-repository]
     permissions:
-      contents: read # checkout
+      contents: read
 
   publish:
     name: Build and push image
-    needs: ci
+    needs: [check, ci]
     runs-on: ubuntu-latest
     timeout-minutes: 30
     environment: release
-    # Releases publish one at a time, and each decides on latest and MAJOR.MINOR
-    # inside this job, so a release that finishes after a higher one cannot move
-    # them back. queue: max lets every waiting release run in turn; without it,
-    # GitHub cancels a waiting one when the next arrives. actionlint 1.7.12 does
-    # not know the key yet.
-    concurrency:
-      group: release-publish
-      queue: max
     permissions:
-      contents: read # checkout
-      packages: write # push the image to GHCR
-    outputs:
-      prerelease: ${{ steps.tag.outputs.prerelease }}
+      contents: read
+      packages: write
     steps:
       - name: Check out repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-          # all tags, to find the highest release
-          fetch-depth: 0
 
-      - name: Check tag and decide on latest
-        id: tag
+      - name: Decide on latest and MAJOR.MINOR
+        id: tags
         env:
-          TAG: ${{ github.ref_name }}
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          VERSION: ${{ inputs.version }}
+          PRERELEASE: ${{ needs.check.outputs.prerelease }}
         run: |
-          set -euo pipefail
-          if [[ ! "$TAG" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-[0-9A-Za-z.-]+)?$ ]]; then
-            echo "::error::Tag ${TAG} is not a version tag (vMAJOR.MINOR.PATCH or vMAJOR.MINOR.PATCH-PRERELEASE)"
-            exit 1
-          fi
-          prerelease=false
-          if [[ "$TAG" == *-* ]]; then
-            prerelease=true
-          fi
-          # `latest` follows the highest non-prerelease version, so tagging a fix
-          # for an older line does not move it backwards.
-          newest="$(git tag --list 'v*.*.*' | { grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' || true; } | sort -V | tail -n 1)"
+          # latest and MAJOR.MINOR stay on the highest version (of their line), so a fix for an
+          # older line does not take them.
+          releases="$( { gh api --paginate "repos/$REPO/git/matching-refs/tags/v" --jq '.[].ref | ltrimstr("refs/tags/")'; echo "v$VERSION"; } \
+            | { grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' || true; } | sort -V)"
           latest=false
-          if [[ "$prerelease" == false && "$TAG" == "$newest" ]]; then
-            latest=true
-          fi
-          # Likewise, MAJOR.MINOR follows the highest release of its line.
           minor=false
-          if [[ "$prerelease" == false ]]; then
-            newest_patch="$(git tag --list "${TAG%.*}.*" | { grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' || true; } | sort -V | tail -n 1)"
-            if [[ "$TAG" == "$newest_patch" ]]; then
+          if [[ "$PRERELEASE" == false ]]; then
+            if [[ "v$VERSION" == "$(tail -n 1 <<< "$releases")" ]]; then
+              latest=true
+            fi
+            if [[ "v$VERSION" == "$(awk -v p="v${VERSION%.*}." 'index($0, p) == 1' <<< "$releases" | tail -n 1)" ]]; then
               minor=true
             fi
           fi
-          echo "Tag ${TAG}: prerelease=${prerelease}, newest release=${newest}, latest=${latest}, MAJOR.MINOR=${minor}"
+          echo "$VERSION: latest=$latest, MAJOR.MINOR=$minor"
           {
-            echo "version=${TAG#v}"
-            echo "prerelease=${prerelease}"
-            echo "latest=${latest}"
-            echo "minor=${minor}"
+            echo "latest=$latest"
+            echo "minor=$minor"
+            echo "minor_tag=${VERSION%.*}"
           } >> "$GITHUB_OUTPUT"
 
       - name: Docker metadata
@@ -122,13 +118,12 @@ jobs:
         uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6.2.0
         with:
           images: ${{ env.IMAGE }}
-          # `latest` is set explicitly below instead of on every non-prerelease tag.
           flavor: |
             latest=false
           tags: |
-            type=semver,pattern={{version}}
-            type=semver,pattern={{major}}.{{minor}},enable=${{ steps.tag.outputs.minor == 'true' }}
-            type=raw,value=latest,enable=${{ steps.tag.outputs.latest == 'true' }}
+            type=raw,value=${{ inputs.version }}
+            type=raw,value=${{ steps.tags.outputs.minor_tag }},enable=${{ steps.tags.outputs.minor == 'true' }}
+            type=raw,value=latest,enable=${{ steps.tags.outputs.latest == 'true' }}
 
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
@@ -140,12 +135,9 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      # A published version is not rebuilt, for example by re-running an old release.
-      # Only "not found" means not published: any other error, such as a rate
-      # limit or a network problem, stops the release.
       - name: Check that the version is not published yet
         env:
-          VERSION: ${{ steps.tag.outputs.version }}
+          VERSION: ${{ inputs.version }}
         run: |
           if output="$(docker buildx imagetools inspect "$IMAGE:$VERSION" 2>&1)"; then
             echo "::error::$IMAGE:$VERSION exists already. If its release failed after the image was pushed, finish it as described under Releases in CONTRIBUTING.md; otherwise release a new version."
@@ -168,42 +160,35 @@ jobs:
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
           build-args: |
-            VERSION=${{ steps.tag.outputs.version }}
+            VERSION=${{ inputs.version }}
             COMMIT=${{ github.sha }}
 
   github-release:
-    name: Create GitHub release
-    needs: publish
+    name: Tag and create the GitHub release
+    needs: [check, publish]
     runs-on: ubuntu-latest
     timeout-minutes: 10
-    # As for the image: one release at a time, deciding on latest right before
-    # the GitHub release is created, also when the job is re-run later.
-    concurrency:
-      group: release-github
-      queue: max
     permissions:
-      contents: write # create the GitHub release
+      contents: write
     steps:
-      - name: Create release
+      - name: Create the tag and the release
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
-          TAG: ${{ github.ref_name }}
-          PRERELEASE: ${{ needs.publish.outputs.prerelease }}
+          TAG: v${{ inputs.version }}
+          PRERELEASE: ${{ needs.check.outputs.prerelease }}
         run: |
-          set -euo pipefail
           if gh release view "$TAG" > /dev/null 2>&1; then
-            echo "Release ${TAG} exists already, leaving it unchanged."
+            echo "Release $TAG exists already, leaving it unchanged."
             exit 0
           fi
-          # GitHub's latest release follows the highest release, as the latest image tag does.
-          newest="$(gh api --paginate "repos/$GH_REPO/git/matching-refs/tags/v" --jq '.[].ref | ltrimstr("refs/tags/")' \
+          newest="$( { gh api --paginate "repos/$GH_REPO/git/matching-refs/tags/v" --jq '.[].ref | ltrimstr("refs/tags/")'; echo "$TAG"; } \
             | { grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' || true; } | sort -V | tail -n 1)"
           latest=false
           if [[ "$PRERELEASE" == false && "$TAG" == "$newest" ]]; then
             latest=true
           fi
-          args=(--verify-tag --generate-notes --title "$TAG" "--latest=${latest}")
+          args=(--target "$GITHUB_SHA" --generate-notes --title "$TAG" "--latest=${latest}")
           if [[ "$PRERELEASE" == true ]]; then
             args+=(--prerelease)
           fi
