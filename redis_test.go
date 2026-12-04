@@ -251,3 +251,23 @@ func readRESPLength(reader *bufio.Reader, prefix byte) (int, error) {
 	}
 	return strconv.Atoi(strings.TrimSuffix(line[1:], "\r\n"))
 }
+
+func TestParseInfoLine(t *testing.T) {
+	tests := []struct {
+		line, key, value string
+		ok               bool
+	}{
+		{"redis_version:7.4.12", "redis_version", "7.4.12", true},
+		{"listener0:name=tcp,bind=*,bind=-::*,port=6379", "listener0", "name=tcp,bind=*,bind=-::*,port=6379", true},
+		{"executable:/usr/local/bin/redis-server", "executable", "/usr/local/bin/redis-server", true},
+		{"empty:", "empty", "", true},
+		{"no colon", "", "", false},
+		{":value", "", "", false},
+	}
+	for _, tt := range tests {
+		key, value, ok := parseInfoLine(tt.line)
+		if key != tt.key || value != tt.value || ok != tt.ok {
+			t.Errorf("parseInfoLine(%q) = %q, %q, %v; want %q, %q, %v", tt.line, key, value, ok, tt.key, tt.value, tt.ok)
+		}
+	}
+}

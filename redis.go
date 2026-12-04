@@ -310,53 +310,48 @@ func (h *RedisHandler) GetMetrics(c *gin.Context) {
 			continue
 		}
 
-		parts := splitString(trimmed, ":")
-		if len(parts) >= 2 {
-			key := trimSpace(parts[0])
-			value := trimSpace(parts[1])
-			if key != "" {
-				switch currentSection {
-				case "Server":
-					if metrics.Server == nil {
-						metrics.Server = make(map[string]string)
-					}
-					metrics.Server[key] = value
-				case "Memory":
-					if metrics.Memory == nil {
-						metrics.Memory = make(map[string]string)
-					}
-					metrics.Memory[key] = value
-				case "Stats":
-					if metrics.Stats == nil {
-						metrics.Stats = make(map[string]string)
-					}
-					metrics.Stats[key] = value
-				case "Clients":
-					if metrics.Clients == nil {
-						metrics.Clients = make(map[string]string)
-					}
-					metrics.Clients[key] = value
-				case "Persistence":
-					if metrics.Persistence == nil {
-						metrics.Persistence = make(map[string]string)
-					}
-					metrics.Persistence[key] = value
-				case "Replication":
-					if metrics.Replication == nil {
-						metrics.Replication = make(map[string]string)
-					}
-					metrics.Replication[key] = value
-				case "CPU":
-					if metrics.CPU == nil {
-						metrics.CPU = make(map[string]string)
-					}
-					metrics.CPU[key] = value
-				case "Keyspace":
-					if metrics.Keyspace == nil {
-						metrics.Keyspace = make(map[string]string)
-					}
-					metrics.Keyspace[key] = value
+		if key, value, ok := parseInfoLine(trimmed); ok {
+			switch currentSection {
+			case "Server":
+				if metrics.Server == nil {
+					metrics.Server = make(map[string]string)
 				}
+				metrics.Server[key] = value
+			case "Memory":
+				if metrics.Memory == nil {
+					metrics.Memory = make(map[string]string)
+				}
+				metrics.Memory[key] = value
+			case "Stats":
+				if metrics.Stats == nil {
+					metrics.Stats = make(map[string]string)
+				}
+				metrics.Stats[key] = value
+			case "Clients":
+				if metrics.Clients == nil {
+					metrics.Clients = make(map[string]string)
+				}
+				metrics.Clients[key] = value
+			case "Persistence":
+				if metrics.Persistence == nil {
+					metrics.Persistence = make(map[string]string)
+				}
+				metrics.Persistence[key] = value
+			case "Replication":
+				if metrics.Replication == nil {
+					metrics.Replication = make(map[string]string)
+				}
+				metrics.Replication[key] = value
+			case "CPU":
+				if metrics.CPU == nil {
+					metrics.CPU = make(map[string]string)
+				}
+				metrics.CPU[key] = value
+			case "Keyspace":
+				if metrics.Keyspace == nil {
+					metrics.Keyspace = make(map[string]string)
+				}
+				metrics.Keyspace[key] = value
 			}
 		}
 	}
@@ -386,17 +381,23 @@ func (h *RedisHandler) GetInfo(c *gin.Context) {
 		if trimmed == "" || trimmed[0] == '#' {
 			continue
 		}
-		parts := splitString(trimmed, ":")
-		if len(parts) >= 2 {
-			key := trimSpace(parts[0])
-			value := trimSpace(parts[1])
-			if key != "" {
-				infoMap[key] = value
-			}
+		if key, value, ok := parseInfoLine(trimmed); ok {
+			infoMap[key] = value
 		}
 	}
 
 	c.JSON(http.StatusOK, RedisInfoResponse{Info: infoMap})
+}
+
+// parseInfoLine splits an INFO line into its field and value at the first
+// colon only, since values can contain colons, as in listener0's bind=-::*.
+func parseInfoLine(line string) (key, value string, ok bool) {
+	key, value, found := strings.Cut(line, ":")
+	key = strings.TrimSpace(key)
+	if !found || key == "" {
+		return "", "", false
+	}
+	return key, strings.TrimSpace(value), true
 }
 
 func (h *RedisHandler) GetDatabases(c *gin.Context) {
