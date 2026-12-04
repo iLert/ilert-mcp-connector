@@ -27,12 +27,17 @@ Do not report security vulnerabilities in issues. Follow the [security policy](S
 These are the checks CI runs on every pull request:
 
 ```sh
+go mod verify
+go mod tidy -diff  # go.mod and go.sum are tidy
 make build         # build ./ilert-mcp-connector
+go vet ./...
 make test          # unit tests with the race detector
 make lint          # golangci-lint
 go run golang.org/x/vuln/cmd/govulncheck@v1.10.0 ./...
 make docker-build  # local container image ilert-mcp-connector:dev
 ```
+
+CI also starts the image and checks its user and the `/health`, `/version` and `/ready` endpoints.
 
 The unit tests need no databases.
 
@@ -66,7 +71,7 @@ curl -H "Authorization: Bearer dev-token" http://localhost:8383/postgres/databas
 4. Write commit subjects in the imperative mood with a [Conventional Commits](https://www.conventionalcommits.org) type, for example `fix(kafka): do not create topics on describe`.
 5. Make sure `make test` and `make lint` pass, then open the pull request and fill in the template.
 
-A maintainer reviews every pull request. CI must pass before it is merged.
+A maintainer reviews every pull request and merges it only after CI has passed.
 
 ## Releases
 

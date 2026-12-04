@@ -118,6 +118,8 @@ curl -H "Authorization: Bearer $AUTH_TOKEN" http://localhost:8383/postgres/datab
 
 `/ready` connects to every enabled system and reports `ok` or the error for each one.
 
+To connect the connector to an AI agent, follow [ilert's documentation](https://docs.ilert.com/ai-and-agents/mcp/ilert-mcp-connector); it also says which systems ilert's agents support.
+
 ## Security and network access
 
 ilert's hosted MCP servers call the connector from the internet, so it must be reachable over a public HTTPS URL. The connector itself serves plain HTTP on `PORT`: put it behind a load balancer, ingress controller or reverse proxy that terminates TLS, and point the MCP server in ilert at that HTTPS URL.
@@ -155,10 +157,10 @@ ilert's hosted MCP servers call the connector from the internet, so it must be r
 | `GET /clickhouse/metrics` | yes | `system.metrics`, `system.events`, `system.asynchronous_metrics`, and replicas, processes, merges and mutations when there are any |
 | `GET /redis/databases` | yes | Database numbers from `CONFIG GET databases`; if `CONFIG` is not allowed, `0` and the databases that hold keys (`INFO keyspace`) |
 | `GET /redis/databases/:database/keys` | yes | One `SCAN` page; `?pattern=` (default `*`) and `?cursor=` (default `0`) |
-| `GET /redis/databases/:database/keys/:key/info` | yes | Type, TTL in seconds (`0` if the key does not expire), size and encoding of a key; `size` is the memory usage in bytes (`MEMORY USAGE`) |
+| `GET /redis/databases/:database/keys/:key/info` | yes | Type, TTL in seconds (`0` if the key does not expire), size and encoding of a key; `size` is the memory usage in bytes (`MEMORY USAGE`) or, if that command fails, the number of elements of a list, set, sorted set, hash or stream, and otherwise `0`. A key that does not exist has the type `none` |
 | `GET /redis/databases/:database/values` | yes | Values of up to 20 string keys, `?keys=["a","b"]` (JSON array), each cut at 1 KiB. Only with `REDIS_ENABLE_SENSITIVE_TOOLS=true`, otherwise `403` |
 | `GET /redis/info` | yes | `INFO` as key-value pairs |
-| `GET /redis/metrics` | yes | `INFO` grouped by section |
+| `GET /redis/metrics` | yes | The `INFO` sections Server, Clients, Memory, Persistence, Stats, Replication, CPU and Keyspace |
 
 The endpoints of a system only exist when that system is enabled.
 
@@ -175,10 +177,10 @@ All configuration is read from environment variables at startup. Boolean variabl
 | Variable | Default | Description |
 | --- | --- | --- |
 | `PORT` | `8383` | HTTP port, on all interfaces |
-| `AUTH_TOKEN` | generated | Token for the protected endpoints. Set it in production: if unset, a random token is generated and logged at `warn` level at startup |
-| `LOG_LEVEL` | `info` | `trace`, `debug`, `info`, `warn`, `error`, `fatal`, `panic` or `disabled`; unknown values mean `info` |
-| `LOG_FORMAT` | console | `json` writes JSON lines to stdout; anything else writes human-readable logs to stderr |
-| `GIN_MODE` | `release` | Mode of the Gin HTTP framework; `debug` adds Gin's debug output |
+| `AUTH_TOKEN` | generated | Token for the protected endpoints. Set it in production: if unset, a random token is generated and logged at `warn` level at startup, so with a `LOG_LEVEL` above `warn` it is not shown |
+| `LOG_LEVEL` | `info` | `trace`, `debug`, `info`, `warn`, `error`, `fatal`, `panic` or `disabled` (case-insensitive). zerolog's level numbers `-1` (`trace`) to `7` work too; `6` and `7` silence all logs. Other values mean `info` |
+| `LOG_FORMAT` | console | `json` writes JSON lines to stdout; anything else writes human-readable logs to stderr. This includes the Kafka client's own log lines |
+| `GIN_MODE` | `release` | Mode of the Gin HTTP framework: `debug`, `release` or `test`. `debug` adds Gin's debug output; other values stop the connector at startup |
 
 ### Kafka
 
@@ -187,7 +189,7 @@ All configuration is read from environment variables at startup. Boolean variabl
 | `KAFKA_ENABLED` | `false` | Enables the `/kafka` endpoints |
 | `KAFKA_BROKERS` | `localhost:9092` | Comma-separated bootstrap brokers |
 | `KAFKA_CLIENT_ID` | `ilert-mcp-connector` | Kafka client ID |
-| `KAFKA_AUTH_TYPE` | `none` | `none`, `PLAIN`, `SCRAM-SHA-256`, `SCRAM-SHA-512`, `SSL` or `SASL_SSL` (case-insensitive). With `KAFKA_USERNAME` and `KAFKA_PASSWORD` set and no auth type, `PLAIN` is used |
+| `KAFKA_AUTH_TYPE` | `none` | `none`, `PLAIN`, `SCRAM-SHA-256`, `SCRAM-SHA-512`, `SSL` or `SASL_SSL` (case-insensitive). With `KAFKA_USERNAME` and `KAFKA_PASSWORD` set and the auth type unset or `none`, `PLAIN` is used |
 | `KAFKA_USERNAME` | | SASL username |
 | `KAFKA_PASSWORD` | | SASL password |
 | `KAFKA_SSL_CERT_LOCATION` | | Path to the client certificate (PEM) |
@@ -343,7 +345,15 @@ databases that hold keys when `CONFIG` is not allowed; Redis records each denied
 
 Kafka: the connector reads cluster metadata, lists and describes consumer groups, lists offsets, and
 fetches the committed offsets of the group passed to the lag endpoint. It does not produce, consume
-or commit, and it asks brokers not to create topics that it looks up.
+or commit, and it asks brokers not to create topics that it looks up. With ACLs, the principal needs
+only `Describe` on the topics and consumer groups, without `Read`, `Write` or `Create`:
+
+```sh
+kafka-acls.sh --bootstrap-server <broker> --add --allow-principal User:mcp_connector \
+  --operation Describe --topic '*' --group '*'
+```
+
+The topic and group lists leave out the ones the principal cannot describe.
 
 ## Kubernetes example
 
